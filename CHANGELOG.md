@@ -20,6 +20,14 @@ following section headings as applicable:
 - **Performance** — measurable performance/stability improvements with no
   behaviour change.
 
+## [0.7.1]
+
+### Changed
+
+- The per-slot **Replay length** maximum is raised from 10 minutes (600 s) to
+  30 minutes (1800 s). Longer buffers reserve proportionally more memory, so
+  the existing size clamp and "replay buffer DECLINED" warnings still apply.
+
 ## [0.7.0]
 
 ### Added
@@ -39,9 +47,6 @@ following section headings as applicable:
   **Stop selected** and operate only on enabled slots. With every slot enabled
   (the default) the behaviour is unchanged from before
   (`019-selective-slot-control`).
-- The per-slot **Replay length** maximum is raised from 10 minutes (600 s) to
-  30 minutes (1800 s). Longer buffers reserve proportionally more memory, so
-  the existing size clamp and "replay buffer DECLINED" warnings still apply.
 
 ### Fixed
 
