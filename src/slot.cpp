@@ -436,6 +436,11 @@ void apply_family_presets(obs_data_t *s, const std::string &enc_id, const SceneS
 		return enc_id.find(needle) != std::string::npos;
 	};
 
+	// QP min/max only apply in quality-targeted modes (CQP/CRF/ICQ/...).
+	// In bitrate or lossless modes the values are kept in config but not written.
+	const bool quality_mode = !rc_util::is_bitrate_based(cfg.rate_control) &&
+				  !rc_util::is_lossless(cfg.rate_control);
+
 	// Resolves to `val` when non-empty, otherwise to `fallback`.
 	// Preserves former hardcoded behavior for old saves that have empty strings.
 	auto eff = [](const std::string &val, const char *fallback) -> const char * {
@@ -457,9 +462,9 @@ void apply_family_presets(obs_data_t *s, const std::string &enc_id, const SceneS
 				obs_data_set_string(s, "x264opts", cfg.x264opts.c_str());
 			if (cfg.aq_mode >= 0)
 				obs_data_set_int(s, "aq_mode", cfg.aq_mode);
-			if (cfg.min_qp >= 0)
+			if (quality_mode && cfg.min_qp >= 0)
 				obs_data_set_int(s, "qpmin", cfg.min_qp);
-			if (cfg.max_qp >= 0)
+			if (quality_mode && cfg.max_qp >= 0)
 				obs_data_set_int(s, "qpmax", cfg.max_qp);
 		}
 	} else if (has("nvenc")) {
@@ -480,9 +485,9 @@ void apply_family_presets(obs_data_t *s, const std::string &enc_id, const SceneS
 			obs_data_set_bool(s, "repeat_headers", cfg.nvenc_repeat_headers);
 			obs_data_set_bool(s, "force_idr", cfg.nvenc_force_idr);
 			obs_data_set_bool(s, "dynamic_bitrate", cfg.nvenc_dyn_bitrate);
-			if (cfg.min_qp >= 0)
+			if (quality_mode && cfg.min_qp >= 0)
 				obs_data_set_int(s, "min_qp", cfg.min_qp);
-			if (cfg.max_qp >= 0)
+			if (quality_mode && cfg.max_qp >= 0)
 				obs_data_set_int(s, "max_qp", cfg.max_qp);
 		}
 	} else if (has("amf")) {
@@ -496,9 +501,9 @@ void apply_family_presets(obs_data_t *s, const std::string &enc_id, const SceneS
 			obs_data_set_bool(s, "vbaq", cfg.amf_vbaq);
 			obs_data_set_bool(s, "preanalysis", cfg.amf_pre_analysis);
 			obs_data_set_bool(s, "enable_throughput", cfg.amf_enable_throughput);
-			if (cfg.min_qp >= 0)
+			if (quality_mode && cfg.min_qp >= 0)
 				obs_data_set_int(s, "min_qp", cfg.min_qp);
-			if (cfg.max_qp >= 0)
+			if (quality_mode && cfg.max_qp >= 0)
 				obs_data_set_int(s, "max_qp", cfg.max_qp);
 		}
 	} else if (has("qsv")) {
@@ -546,6 +551,9 @@ void apply_encoder_settings(obs_data_t *s, const std::string &enc_id, const Scen
 		// No numeric value for lossless.
 	} else if (rc_util::is_bitrate_based(rc)) {
 		obs_data_set_int(s, "bitrate", cfg.rc_value);
+		// Peak ceiling for variable-bitrate modes only; CBR has no separate peak.
+		if (rc != "CBR" && cfg.max_bitrate > 0)
+			obs_data_set_int(s, "max_bitrate", (long long)cfg.max_bitrate);
 	} else {
 		set_quality_value(s, enc_id.c_str(), (int)cfg.rc_value);
 	}
