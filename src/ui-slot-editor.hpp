@@ -70,6 +70,9 @@ private:
 	// multipass_combo_, then shows/hides all encoder-specific widgets.
 	void update_encoder_specific_ui(obs_properties_t *ext_props = nullptr);
 	void update_shared_encoder_visibility();
+	// Visibility-only refresh of the rows that depend on the rate-control mode
+	// (QP rows, Max-bitrate row). MUST NOT repopulate any combo.
+	void update_rate_control_dependent_ui();
 
 	SceneSlot::Config cfg_;
 
@@ -85,7 +88,8 @@ private:
 	QComboBox *aenc_combo_ = nullptr; // audio encoder
 	QComboBox *rc_combo_ = nullptr;   // rate control mode
 	QLabel *rc_value_label_ = nullptr;
-	QSpinBox *rc_value_spin_ = nullptr; // bitrate OR quality value
+	QSpinBox *rc_value_spin_ = nullptr;    // bitrate OR quality value
+	QSpinBox *max_bitrate_spin_ = nullptr; // VBR peak ceiling (kbps); 0 = Auto
 	QSpinBox *abitrate_spin_ = nullptr;
 	QCheckBox *replay_check_ = nullptr;
 	QCheckBox *replay_only_check_ = nullptr;
@@ -150,6 +154,7 @@ private:
 
 	uint64_t cached_avail_mb_ = 0;
 	uint64_t cached_total_mb_ = 0;
+	bool enc_has_max_bitrate_ = false; // current encoder exposes a "max_bitrate" property
 
 	// Guards so programmatic combo repopulation doesn't recurse through slots.
 	bool loading_ = false;
