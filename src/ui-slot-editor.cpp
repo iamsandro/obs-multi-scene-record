@@ -388,7 +388,7 @@ SlotEditor::SlotEditor(QWidget* parent, SceneSlot::Config cfg)
             this, [this](int) { update_mp4_warning(); });
     update_mp4_warning();
 
-    replay_secs_ = new QSpinBox; replay_secs_->setRange(5, 600);
+    replay_secs_ = new QSpinBox; replay_secs_->setRange(5, 1800);
     replay_secs_->setValue((int)cfg_.replay_seconds); replay_secs_->setSuffix(" s");
     form->addRow("Replay length", replay_secs_);
 
