@@ -204,6 +204,16 @@ SlotEditor::SlotEditor(QWidget *parent, SceneSlot::Config cfg) : QDialog(parent)
 	rc_value_spin_->setValue((int)cfg_.rc_value);
 	form->addRow(rc_value_label_, rc_value_spin_);
 
+	max_bitrate_spin_ = new QSpinBox;
+	max_bitrate_spin_->setRange(0, 300000);
+	max_bitrate_spin_->setSuffix(" kbps");
+	max_bitrate_spin_->setSpecialValueText("Auto"); // shown at value 0
+	max_bitrate_spin_->setValue((int)cfg_.max_bitrate);
+	max_bitrate_spin_->setToolTip("Peak bitrate ceiling for variable-bitrate (VBR) modes.\n"
+				      "Auto (0) lets the encoder pick its own default.\n"
+				      "Only used by encoders that expose a max-bitrate setting (e.g. NVENC/AMF/QSV).");
+	form->addRow("Max bitrate", max_bitrate_spin_);
+
 	// Populate rate control modes from the selected encoder, then size the
 	// value field. Done after both widgets exist so the slots can touch them.
 	populate_rate_control_combo();
@@ -764,6 +774,7 @@ void SlotEditor::on_rc_changed()
 	// mode switch doesn't silently discard a still-valid value.
 	cfg_.rc_value = (uint32_t)rc_value_spin_->value();
 	update_rc_value_field();
+	update_rate_control_dependent_ui();
 }
 
 void SlotEditor::update_mp4_warning()
@@ -887,6 +898,7 @@ void SlotEditor::on_accept()
 		if (cfg_.rate_control.empty())
 			cfg_.rate_control = "CBR";
 		cfg_.rc_value = (uint32_t)rc_value_spin_->value();
+		cfg_.max_bitrate = (uint32_t)max_bitrate_spin_->value();
 	}
 
 	cfg_.audio_bitrate = (uint32_t)abitrate_spin_->value();
@@ -1040,6 +1052,14 @@ void SlotEditor::update_encoder_specific_ui(obs_properties_t *ext_props)
 		set_form_row_visible(form_, multipass_combo_, is_nvenc && multipass_combo_->count() > 0);
 	}
 
+	// Max bitrate (VBR): does this encoder expose the property at all? Encoder-only
+	// fact; the mode-dependent visibility is applied in update_rate_control_dependent_ui.
+	{
+		IntRange mbr = props ? introspect_int_range(props, "max_bitrate") : IntRange{};
+		enc_has_max_bitrate_ = mbr.found;
+		max_bitrate_spin_->setRange(0, mbr.found ? mbr.max : 300000);
+	}
+
 	if (own_props && props)
 		obs_properties_destroy(props);
 
@@ -1069,10 +1089,8 @@ void SlotEditor::update_encoder_specific_ui(obs_properties_t *ext_props)
 		advanced_box_->setVisible(has_any_advanced && advanced_check_ && advanced_check_->isChecked());
 	}
 
-	// Advanced: common (max/min QP) — x264, NVENC, AMF.
-	const bool has_qp = is_x264 || is_nvenc || is_amf;
-	set_form_row_visible(adv_form_, max_qp_spin_, has_qp);
-	set_form_row_visible(adv_form_, min_qp_spin_, has_qp);
+	// Advanced: common (max/min QP) visibility is mode-dependent — handled in
+	// update_rate_control_dependent_ui (called at the tail of this function).
 
 	// Advanced: x264.
 	if (cabac_check_)
@@ -1113,6 +1131,29 @@ void SlotEditor::update_encoder_specific_ui(obs_properties_t *ext_props)
 	set_form_row_visible(adv_form_, hevc_tier_combo_, is_hevc);
 	set_form_row_visible(adv_form_, av1_tile_cols_spin_, is_av1);
 	set_form_row_visible(adv_form_, av1_tile_rows_spin_, is_av1);
+
+	// Mode-dependent rows (QP, Max bitrate) reflect the current RC selection.
+	update_rate_control_dependent_ui();
+}
+
+void SlotEditor::update_rate_control_dependent_ui()
+{
+	const std::string enc_id = venc_combo_->currentData().toString().toStdString();
+	const bool is_x264 = enc_has(enc_id, "x264");
+	const bool is_nvenc = enc_has(enc_id, "nvenc");
+	const bool is_amf = enc_has(enc_id, "amf");
+
+	const std::string mode = rc_combo_->currentData().toString().toStdString();
+	const bool is_quality_mode = !rc_util::is_bitrate_based(mode) && !rc_util::is_lossless(mode);
+	const bool is_vbr_family = rc_util::is_bitrate_based(mode) && mode != "CBR";
+
+	// QP rows: encoder family supports them AND a quality-targeted mode is active.
+	const bool qp_visible = (is_x264 || is_nvenc || is_amf) && is_quality_mode;
+	set_form_row_visible(adv_form_, max_qp_spin_, qp_visible);
+	set_form_row_visible(adv_form_, min_qp_spin_, qp_visible);
+
+	// Max-bitrate row: encoder exposes the property AND a variable-bitrate mode is active.
+	set_form_row_visible(form_, max_bitrate_spin_, enc_has_max_bitrate_ && is_vbr_family);
 }
 
 void SlotEditor::on_replay_max_size_inputs_changed()

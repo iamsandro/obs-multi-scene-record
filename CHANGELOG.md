@@ -20,6 +20,23 @@ following section headings as applicable:
 - **Performance** — measurable performance/stability improvements with no
   behaviour change.
 
+## [0.7.3]
+
+### Added
+
+- Per-slot **Max bitrate** field for variable-bitrate (VBR) modes. Sets the
+  encoder's peak-bitrate ceiling; `Auto` (0) leaves the encoder default. Shown
+  only for encoders that expose a max-bitrate setting (NVENC/AMF/QSV) while a
+  VBR-family mode is selected.
+
+### Changed
+
+- The slot editor now updates encoder settings when the **rate-control mode**
+  changes: **Max QP** / **Min QP** are shown only in quality-targeted modes
+  (CQP/CRF/…) and hidden in bitrate/lossless modes, and the QP values are no
+  longer written to the encoder outside quality modes. Stored QP values are kept
+  when hidden.
+
 ## [0.7.2]
 
 ### Fixed

@@ -511,6 +511,7 @@ static obs_data_t *slot_to_data(const SceneSlot::Config &c)
 	obs_data_set_string(d, "audio_encoder_id", c.audio_encoder_id.c_str());
 	obs_data_set_string(d, "rate_control", c.rate_control.c_str());
 	obs_data_set_int(d, "rc_value", c.rc_value);
+	obs_data_set_int(d, "max_bitrate", c.max_bitrate);
 	obs_data_set_int(d, "audio_bitrate", c.audio_bitrate);
 	obs_data_set_int(d, "audio_tracks", c.audio_tracks);
 	obs_data_set_bool(d, "replay_enabled", c.replay_enabled);
@@ -575,6 +576,7 @@ static SceneSlot::Config slot_from_data(obs_data_t *d, std::unordered_map<std::s
 	c.audio_encoder_id = obs_data_get_string(d, "audio_encoder_id");
 	c.rate_control = obs_data_get_string(d, "rate_control");
 	c.rc_value = (uint32_t)obs_data_get_int(d, "rc_value");
+	c.max_bitrate = (uint32_t)obs_data_get_int(d, "max_bitrate");
 	c.audio_bitrate = (uint32_t)obs_data_get_int(d, "audio_bitrate");
 	c.audio_tracks = (uint32_t)obs_data_get_int(d, "audio_tracks");
 	c.replay_enabled = obs_data_get_bool(d, "replay_enabled");
