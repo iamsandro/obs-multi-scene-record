@@ -19,6 +19,7 @@
 #include <intrin.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -136,8 +137,32 @@ uint64_t available_physical_mb()
 #endif
 }
 
+uint64_t total_physical_mb()
+{
+#ifdef _WIN32
+	MEMORYSTATUSEX msex{};
+	msex.dwLength = sizeof(msex);
+	if (!GlobalMemoryStatusEx(&msex))
+		return 0;
+	return (uint64_t)msex.ullTotalPhys / (1024 * 1024);
+#elif defined(__APPLE__)
+	int mib[2] = {CTL_HW, HW_MEMSIZE};
+	uint64_t total_bytes = 0;
+	size_t len = sizeof(total_bytes);
+	if (sysctl(mib, 2, &total_bytes, &len, nullptr, 0) != 0)
+		return 0;
+	return total_bytes / (1024 * 1024);
+#else
+	struct sysinfo si{};
+	if (sysinfo(&si) != 0)
+		return 0;
+	return (uint64_t)si.totalram * si.mem_unit / (1024 * 1024);
+#endif
+}
+
 uint64_t resolve_max_size_mb(const SceneSlot::Config &cfg, const EffectiveRC &eff, bool *out_was_clamped,
-			     uint64_t *out_requested_mb, uint64_t *out_auto_mb, uint32_t *out_assumed_kbps)
+			     uint64_t *out_requested_mb, uint64_t *out_auto_mb, uint32_t *out_assumed_kbps,
+			     bool *out_exceeds_avail)
 {
 	// O-003: compute the estimate chain ONCE and surface the intermediate
 	// values callers previously recomputed (auto-derived MB, assumed kbps).
@@ -149,22 +174,40 @@ uint64_t resolve_max_size_mb(const SceneSlot::Config &cfg, const EffectiveRC &ef
 		*out_auto_mb = auto_mb;
 	if (out_assumed_kbps)
 		*out_assumed_kbps = (uint32_t)est_kbps;
-	uint64_t requested_mb = (cfg.replay_max_size_mb > 0) ? cfg.replay_max_size_mb : auto_mb;
+	bool manual = cfg.replay_max_size_mb > 0;
+	uint64_t requested_mb = manual ? cfg.replay_max_size_mb : auto_mb;
 	if (out_requested_mb)
 		*out_requested_mb = requested_mb;
 
 	uint64_t avail_mb = available_physical_mb();
 	uint64_t clamped_mb;
-	bool was_clamped;
-	if (avail_mb > 0 && requested_mb > avail_mb / 2) {
-		clamped_mb = avail_mb / 2;
-		was_clamped = true;
+	bool was_clamped = false;
+	bool exceeds_avail = false;
+	if (manual) {
+		// A manual override is an explicit user choice: honor it up to a
+		// hard physical ceiling (total installed RAM). Reserving more than
+		// currently-free RAM is allowed but flagged as advisory.
+		uint64_t total_mb = total_physical_mb();
+		if (total_mb > 0 && requested_mb > total_mb) {
+			clamped_mb = total_mb;
+			was_clamped = true;
+		} else {
+			clamped_mb = requested_mb;
+		}
+		exceeds_avail = (avail_mb > 0 && clamped_mb > avail_mb);
 	} else {
-		clamped_mb = requested_mb;
-		was_clamped = false;
+		// Auto-derived sizing keeps the conservative half-of-free-RAM guard.
+		if (avail_mb > 0 && requested_mb > avail_mb / 2) {
+			clamped_mb = avail_mb / 2;
+			was_clamped = true;
+		} else {
+			clamped_mb = requested_mb;
+		}
 	}
 	if (out_was_clamped)
 		*out_was_clamped = was_clamped;
+	if (out_exceeds_avail)
+		*out_exceeds_avail = exceeds_avail;
 
 	if (clamped_mb < 50)
 		return 0;
@@ -1103,6 +1146,7 @@ bool SceneSlot::setup_outputs(const Config &cfg, const EffectiveRC &eff, obs_enc
 	// ---- replay buffer (optional) ----
 	if (cfg.replay_enabled) {
 		bool was_clamped = false;
+		bool exceeds_avail = false;
 		uint64_t requested_mb = 0;
 		uint64_t auto_mb = 0;
 		uint32_t assumed_kbps = 0;
@@ -1110,7 +1154,7 @@ bool SceneSlot::setup_outputs(const Config &cfg, const EffectiveRC &eff, obs_enc
 		// and assumed kbps it computes internally, so the estimate chain
 		// runs exactly once per start (values identical by construction).
 		uint64_t resolved_mb = replay_buffer_util::resolve_max_size_mb(cfg, eff, &was_clamped, &requested_mb,
-									       &auto_mb, &assumed_kbps);
+									       &auto_mb, &assumed_kbps, &exceeds_avail);
 
 		if (resolved_mb == 0) {
 			blog(LOG_ERROR,
@@ -1157,6 +1201,16 @@ bool SceneSlot::setup_outputs(const Config &cfg, const EffectiveRC &eff, obs_enc
 					     "(user override; auto-derived would have been %llu MB)",
 					     cfg.name.c_str(), (unsigned long long)resolved_mb,
 					     (unsigned long long)auto_mb);
+					if (exceeds_avail) {
+						blog(LOG_WARNING,
+						     "[multi-scene-rec] '%s': replay buffer reserves %llu MB, "
+						     "more than the %llu MB currently free on the host. The "
+						     "override is honored, but the OS may page or the buffer "
+						     "may fail to fill under memory pressure. Lower 'Max replay "
+						     "buffer size (MB)' or free up RAM if you hit instability.",
+						     cfg.name.c_str(), (unsigned long long)resolved_mb,
+						     (unsigned long long)replay_buffer_util::available_physical_mb());
+					}
 				}
 			}
 

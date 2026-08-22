@@ -439,14 +439,21 @@ uint64_t estimated_kbps(const SceneSlot::Config &cfg, const struct EffectiveRC &
 // Auto-derived max_size_mb from estimated_kbps × replay_seconds × 2× margin.
 uint64_t auto_derived_max_size_mb(const SceneSlot::Config &cfg, const struct EffectiveRC &eff);
 
-// Host available physical RAM in MB (platform-specific). Returns 0 on failure.
+// Host available (free) physical RAM in MB (platform-specific). Returns 0 on failure.
 uint64_t available_physical_mb();
+
+// Host total installed physical RAM in MB (platform-specific). Returns 0 on failure.
+uint64_t total_physical_mb();
 
 // Entry point: returns the resolved cap (0 = decline replay buffer).
 // O-003: also surfaces the auto-derived MB and assumed kbps computed
 // internally so callers reuse them instead of re-running the estimate chain.
+// A manual override (cfg.replay_max_size_mb > 0) is honored up to total
+// physical RAM; auto-derived sizing stays clamped to half of free RAM.
+// out_exceeds_avail flags a manual value larger than currently-free RAM
+// (honored, but advisory — reserving it may force paging under load).
 uint64_t resolve_max_size_mb(const SceneSlot::Config &cfg, const struct EffectiveRC &eff, bool *out_was_clamped,
 			     uint64_t *out_requested_mb, uint64_t *out_auto_mb = nullptr,
-			     uint32_t *out_assumed_kbps = nullptr);
+			     uint32_t *out_assumed_kbps = nullptr, bool *out_exceeds_avail = nullptr);
 
 } // namespace replay_buffer_util

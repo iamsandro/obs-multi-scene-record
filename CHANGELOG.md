@@ -20,6 +20,18 @@ following section headings as applicable:
 - **Performance** — measurable performance/stability improvements with no
   behaviour change.
 
+## [0.7.2]
+
+### Fixed
+
+- The per-slot **Max replay buffer size (MB)** override was silently clamped to
+  half of the host's *currently-free* RAM, so on a 16 GB machine with ~8 GB free
+  a requested 6–8 GB buffer collapsed to ~4 GB. A manual override is now honored
+  up to total installed physical RAM; only auto-derived sizing keeps the
+  conservative half-of-free-RAM guard. If a manual value exceeds currently-free
+  RAM it is still honored but logs an advisory (and the editor flags it), and a
+  value above total RAM is clamped to total RAM.
+
 ## [0.7.1]
 
 ### Changed

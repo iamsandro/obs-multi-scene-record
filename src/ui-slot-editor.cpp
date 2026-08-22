@@ -80,6 +80,7 @@ SlotEditor::SlotEditor(QWidget *parent, SceneSlot::Config cfg) : QDialog(parent)
 	setWindowTitle("Slot Configuration");
 	resize(700, 900);
 	cached_avail_mb_ = replay_buffer_util::available_physical_mb();
+	cached_total_mb_ = replay_buffer_util::total_physical_mb();
 
 	form_ = new QFormLayout;
 	auto *form = form_;
@@ -1149,16 +1150,32 @@ void SlotEditor::on_replay_max_size_inputs_changed()
 	else
 		eff = {preview.rate_control, preview.rc_value, false, ""};
 
+	// Mirror replay_buffer_util::resolve_max_size_mb exactly: a manual override
+	// is honored up to total physical RAM (advisory if above free RAM); auto
+	// sizing keeps the half-of-free-RAM guard.
 	uint64_t auto_mb = replay_buffer_util::auto_derived_max_size_mb(preview, eff);
-	uint64_t requested_mb = (preview.replay_max_size_mb > 0) ? preview.replay_max_size_mb : auto_mb;
+	bool manual = preview.replay_max_size_mb > 0;
+	uint64_t requested_mb = manual ? preview.replay_max_size_mb : auto_mb;
 	uint64_t avail_mb = cached_avail_mb_;
+	uint64_t total_mb = cached_total_mb_;
 	bool was_clamped = false;
+	bool exceeds_avail = false;
 	uint64_t resolved;
-	if (avail_mb > 0 && requested_mb > avail_mb / 2) {
-		resolved = avail_mb / 2;
-		was_clamped = true;
+	if (manual) {
+		if (total_mb > 0 && requested_mb > total_mb) {
+			resolved = total_mb;
+			was_clamped = true;
+		} else {
+			resolved = requested_mb;
+		}
+		exceeds_avail = (avail_mb > 0 && resolved > avail_mb);
 	} else {
-		resolved = requested_mb;
+		if (avail_mb > 0 && requested_mb > avail_mb / 2) {
+			resolved = avail_mb / 2;
+			was_clamped = true;
+		} else {
+			resolved = requested_mb;
+		}
 	}
 	if (resolved < 50)
 		resolved = 0;
@@ -1166,7 +1183,17 @@ void SlotEditor::on_replay_max_size_inputs_changed()
 	if (resolved == 0) {
 		replay_max_size_label_->setText(QString("(would be declined \xe2\x80\x94 host RAM too low)"));
 		replay_max_size_label_->setStyleSheet("color: rgb(220, 140, 60);");
-	} else if (preview.replay_max_size_mb > 0) {
+	} else if (manual && was_clamped) {
+		replay_max_size_label_->setText(
+			QString("(clamped to %1 MB \xe2\x80\x94 host has %2 MB total RAM)").arg(resolved).arg(total_mb));
+		replay_max_size_label_->setStyleSheet("color: rgb(220, 140, 60);");
+	} else if (manual && exceeds_avail) {
+		replay_max_size_label_->setText(
+			QString("(set: %1 MB \xe2\x80\x94 exceeds %2 MB free; may page under load)")
+				.arg(resolved)
+				.arg(avail_mb));
+		replay_max_size_label_->setStyleSheet("color: rgb(220, 140, 60);");
+	} else if (manual) {
 		replay_max_size_label_->setText(
 			QString("(set: %1 MB \xe2\x80\x94 auto would be %2 MB)").arg(resolved).arg(auto_mb));
 		replay_max_size_label_->setStyleSheet("");
