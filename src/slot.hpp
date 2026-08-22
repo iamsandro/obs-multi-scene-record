@@ -58,6 +58,11 @@ public:
 		std::string rate_control = "CBR";
 		uint32_t rc_value = 6000;
 
+		// Peak bitrate ceiling (kbps) for variable-bitrate modes. 0 = Auto
+		// (not written; encoder uses its own default). Only meaningful for
+		// encoders that expose a "max_bitrate" property in VBR-family modes.
+		uint32_t max_bitrate = 0;
+
 		uint32_t audio_bitrate = 160;
 		// Bitmask of OBS audio tracks 1-6 to record. Bit 0 = track 1.
 		uint32_t audio_tracks = 0x01;
