@@ -187,6 +187,47 @@ bool SlotManager::remove_slot_by_id(const std::string &slot_id)
 	return true;
 }
 
+bool SlotManager::sync_linked_sizes()
+{
+	bool changed = false;
+	for (auto &s : snapshot_slots().items)
+		changed |= s->sync_linked_size();
+	return changed;
+}
+
+SlotManager::SizePresetResult SlotManager::apply_size_preset(const std::string &id, uint32_t width, uint32_t height)
+{
+	std::shared_ptr<SceneSlot> target;
+	const auto items = snapshot_slots().items;
+	auto find = [&items](const std::string &want) -> std::shared_ptr<SceneSlot> {
+		for (auto &s : items)
+			if (s->config().id == want)
+				return s;
+		return nullptr;
+	};
+	target = find(id);
+	// A slot that borrows an encoder records its owner's picture and size.
+	if (target && !target->config().shared_encoder_slot_id.empty())
+		target = find(target->config().shared_encoder_slot_id);
+	if (!target)
+		return SizePresetResult::NotFound;
+
+	// Resizing the browser would distort any recording that shows it.
+	const SceneSlot::Config cfg = target->config();
+	for (auto &s : items) {
+		if (!s->is_running())
+			continue;
+		const auto &c = s->config();
+		if (c.scene_name == cfg.scene_name || c.id == cfg.id || c.shared_encoder_slot_id == cfg.id)
+			return SizePresetResult::Recording;
+	}
+
+	const bool linked = !cfg.size_source_uuid.empty() || !cfg.size_source_name.empty();
+	if (linked && !size_link::resize_source(cfg, width, height))
+		return SizePresetResult::NotFound;
+	return target->set_size_preset(width, height) ? SizePresetResult::Ok : SizePresetResult::Recording;
+}
+
 bool SlotManager::set_slot_enabled_by_id(const std::string &id, bool enabled)
 {
 	// Feature 019 (research D4): resolve under mtx_, copy the shared_ptr,
@@ -502,6 +543,10 @@ static obs_data_t *slot_to_data(const SceneSlot::Config &c)
 	obs_data_set_string(d, "scene_name", c.scene_name.c_str());
 	obs_data_set_int(d, "width", c.width);
 	obs_data_set_int(d, "height", c.height);
+	obs_data_set_string(d, "size_source_uuid", c.size_source_uuid.c_str());
+	obs_data_set_string(d, "size_source_name", c.size_source_name.c_str());
+	obs_data_set_int(d, "portrait_width", c.portrait_width);
+	obs_data_set_int(d, "portrait_height", c.portrait_height);
 	obs_data_set_int(d, "fps_num", c.fps_num);
 	obs_data_set_int(d, "fps_den", c.fps_den);
 	obs_data_set_string(d, "path", c.path.c_str());
@@ -567,6 +612,13 @@ static SceneSlot::Config slot_from_data(obs_data_t *d, std::unordered_map<std::s
 	c.scene_name = obs_data_get_string(d, "scene_name");
 	c.width = (uint32_t)obs_data_get_int(d, "width");
 	c.height = (uint32_t)obs_data_get_int(d, "height");
+	c.size_source_uuid = obs_data_get_string(d, "size_source_uuid");
+	c.size_source_name = obs_data_get_string(d, "size_source_name");
+	// Absent in older saves -> keep the struct defaults.
+	if (obs_data_get_int(d, "portrait_width") > 0 && obs_data_get_int(d, "portrait_height") > 0) {
+		c.portrait_width = (uint32_t)obs_data_get_int(d, "portrait_width");
+		c.portrait_height = (uint32_t)obs_data_get_int(d, "portrait_height");
+	}
 	c.fps_num = (uint32_t)obs_data_get_int(d, "fps_num");
 	c.fps_den = (uint32_t)obs_data_get_int(d, "fps_den");
 	c.path = obs_data_get_string(d, "path");

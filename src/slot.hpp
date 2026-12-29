@@ -44,6 +44,15 @@ public:
 		std::string scene_name;
 		uint32_t width = 1920;
 		uint32_t height = 1080;
+		// Optional link to a browser source of the slot's scene. When set,
+		// width/height follow the size that source occupies in the scene.
+		// The UUID survives renames; the name is a fallback and UI label.
+		std::string size_source_uuid;
+		std::string size_source_name;
+		// Vertical size the dock's orientation button toggles to: the last
+		// vertical preset picked for this slot.
+		uint32_t portrait_width = 810;
+		uint32_t portrait_height = 1080;
 		uint32_t fps_num = 60;
 		uint32_t fps_den = 1;
 		std::string path;
@@ -211,6 +220,16 @@ public:
 
 	const Config &config() const { return cfg_; }
 	void update_config(const Config &c);
+
+	// Re-reads the linked browser source and updates width/height. No-op for
+	// unlinked or running slots (an encoder cannot be resized mid-recording;
+	// the new size is picked up once the slot stops). Returns true on change.
+	bool sync_linked_size();
+
+	// Applies a size preset: remembers it when vertical and, for slots not
+	// linked to a browser source, sets width/height directly. Returns false
+	// while running.
+	bool set_size_preset(uint32_t width, uint32_t height);
 
 	// Narrow mutator for Config::enabled (feature 019): takes slot_mtx_ and
 	// flips ONLY the flag — unlike update_config there is no hotkey
@@ -407,6 +426,31 @@ std::string sanitize_for_filename(const std::string &name);
 std::string build_replay_format(const SceneSlot::Config &cfg);
 
 } // namespace replay_util
+
+// --- linked size helpers -----------------------------------------------------
+
+namespace size_link {
+
+struct BrowserItem {
+	std::string uuid;
+	std::string name;
+	uint32_t width = 0; // on-canvas size, already encoder-safe (even, clamped)
+	uint32_t height = 0;
+};
+
+// Browser sources in the scene, including those inside groups.
+std::vector<BrowserItem> list_browsers(const std::string &scene_name);
+
+// Overwrites cfg.width/height from the linked source. Returns true only when
+// the values changed; an unresolvable link keeps the last known size.
+// Takes no plugin locks.
+bool apply(SceneSlot::Config &cfg);
+
+// Resizes the linked browser source itself. False if the link is unset or
+// cannot be resolved.
+bool resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height);
+
+} // namespace size_link
 
 // --- rate control helpers (shared with the UI editor) ------------------------
 

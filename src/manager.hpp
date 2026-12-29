@@ -101,6 +101,15 @@ public:
 	// (same contract as update_slot_by_id).
 	bool set_slot_enabled_by_id(const std::string &id, bool enabled);
 
+	// Updates every stopped slot whose size is linked to a browser source.
+	// Returns true if any slot changed (the dock then repaints).
+	bool sync_linked_sizes();
+
+	// Switches a slot to a size preset. A linked slot resizes its browser
+	// source and then follows it; an unlinked one is resized directly.
+	enum class SizePresetResult { Ok, Recording, NotFound };
+	SizePresetResult apply_size_preset(const std::string &id, uint32_t width, uint32_t height);
+
 	// Feature 019 (research D3): bulk actions for the dock buttons and the
 	// two global hotkeys — they act only on slots whose Config::enabled is
 	// set. stop_all() stays unfiltered for the internal lifecycle paths

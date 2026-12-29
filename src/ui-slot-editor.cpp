@@ -110,6 +110,16 @@ SlotEditor::SlotEditor(QWidget *parent, SceneSlot::Config cfg) : QDialog(parent)
 	res_wrap->setLayout(res_row);
 	form->addRow("Resolution", res_wrap);
 
+	size_source_combo_ = new QComboBox;
+	size_source_combo_->setToolTip("Keep this slot's resolution equal to the size of a browser source\n"
+				       "in the scene. Changes made while recording apply after it stops.");
+	populate_size_source_combo();
+	form->addRow("Match size to browser", size_source_combo_);
+	connect(size_source_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		[this](int) { update_size_link_ui(); });
+	connect(scene_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		[this](int) { populate_size_source_combo(); });
+
 	auto *fps_row = new QHBoxLayout;
 	fps_num_spin_ = new QSpinBox;
 	fps_num_spin_->setRange(1, 240000);
@@ -506,6 +516,53 @@ void SlotEditor::populate_scene_combo()
 	}
 }
 
+void SlotEditor::populate_size_source_combo()
+{
+	// Item data: [uuid, name, width, height]; the manual entry has none.
+	const QString scene_data = scene_combo_->currentData().toString();
+	const std::string scene = (scene_data.isEmpty() ? scene_combo_->currentText() : scene_data).toStdString();
+	const QString want_uuid = QString::fromStdString(cfg_.size_source_uuid);
+	const QString want_name = QString::fromStdString(cfg_.size_source_name);
+
+	size_source_combo_->blockSignals(true);
+	size_source_combo_->clear();
+	size_source_combo_->addItem("(manual)");
+	int by_uuid = -1, by_name = -1;
+	for (const auto &b : size_link::list_browsers(scene)) {
+		const QString uuid = QString::fromStdString(b.uuid);
+		const QString name = QString::fromStdString(b.name);
+		size_source_combo_->addItem(QString("%1  (%2x%3)").arg(name).arg(b.width).arg(b.height),
+					    QVariantList{uuid, name, b.width, b.height});
+		const int idx = size_source_combo_->count() - 1;
+		if (by_uuid < 0 && !want_uuid.isEmpty() && uuid == want_uuid)
+			by_uuid = idx;
+		if (by_name < 0 && !want_name.isEmpty() && name == want_name)
+			by_name = idx;
+	}
+	int sel = by_uuid >= 0 ? by_uuid : by_name;
+	if (sel < 0 && !want_uuid.isEmpty() && scene == cfg_.scene_name) {
+		// Linked source is gone from this scene: keep the link visible.
+		size_source_combo_->addItem(QString("[missing] %1").arg(want_name),
+					    QVariantList{want_uuid, want_name, cfg_.width, cfg_.height});
+		sel = size_source_combo_->count() - 1;
+	}
+	size_source_combo_->setCurrentIndex(sel < 0 ? 0 : sel);
+	size_source_combo_->blockSignals(false);
+	update_size_link_ui();
+}
+
+void SlotEditor::update_size_link_ui()
+{
+	const QVariantList link = size_source_combo_->currentData().toList();
+	const bool linked = link.size() == 4;
+	if (linked) {
+		w_spin_->setValue(link[2].toInt());
+		h_spin_->setValue(link[3].toInt());
+	}
+	w_spin_->setEnabled(!linked);
+	h_spin_->setEnabled(!linked);
+}
+
 void SlotEditor::populate_video_encoder_combo()
 {
 	const char *enc_id = nullptr;
@@ -812,6 +869,9 @@ void SlotEditor::on_accept()
 		cfg_.width = 64;
 	if (cfg_.height < 64)
 		cfg_.height = 64;
+	const QVariantList link = size_source_combo_->currentData().toList();
+	cfg_.size_source_uuid = link.size() == 4 ? link[0].toString().toStdString() : std::string();
+	cfg_.size_source_name = link.size() == 4 ? link[1].toString().toStdString() : std::string();
 	cfg_.fps_num = (uint32_t)fps_num_spin_->value();
 	cfg_.fps_den = (uint32_t)fps_den_spin_->value();
 	cfg_.path = path_edit_->text().toStdString();
@@ -1256,6 +1316,7 @@ void SlotEditor::update_shared_encoder_visibility()
 
 	// Resolution row
 	set_form_row_visible(form_, w_spin_->parentWidget(), !is_shared);
+	set_form_row_visible(form_, size_source_combo_, !is_shared);
 	// FPS row
 	set_form_row_visible(form_, fps_num_spin_->parentWidget(), !is_shared);
 	// Scene (dependent has no view, scene is meaningless)

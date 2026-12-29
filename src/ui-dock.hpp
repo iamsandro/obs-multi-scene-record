@@ -3,12 +3,14 @@
 #include <QWidget>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 class QTableWidget;
 class QPushButton;
 class QCheckBox;
 class QTimer;
+class QToolButton;
 
 class MultiSceneRecordDock : public QWidget {
 	Q_OBJECT
@@ -46,6 +48,12 @@ private:
 	// the slot's true state (rapid-toggle convergence).
 	void on_enabled_toggled(int row, bool checked);
 
+	// Orientation button. toggle flips horizontal <-> the slot's last
+	// vertical preset; the menu applies an explicit size.
+	void toggle_orientation();
+	void apply_size(uint32_t width, uint32_t height);
+	int target_row() const; // selected row, or the only slot; -1 if none
+
 	int current_row() const;
 	void apply_stats_visibility();
 	void save_pref_stats_enabled(bool on);
@@ -58,8 +66,10 @@ private:
 	QPushButton *start_btn_ = nullptr;
 	QPushButton *stop_btn_ = nullptr;
 	QPushButton *save_btn_ = nullptr;
+	QToolButton *orient_btn_ = nullptr;
 	QCheckBox *stats_chk_ = nullptr;
 	QTimer *stats_timer_ = nullptr;
+	QTimer *size_timer_ = nullptr; // follows linked browser sources
 
 	bool stats_enabled_ = true;
 

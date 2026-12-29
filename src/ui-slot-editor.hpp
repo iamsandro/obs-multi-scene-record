@@ -28,6 +28,8 @@ private slots:
 
 private:
 	void populate_scene_combo();
+	void populate_size_source_combo();
+	void update_size_link_ui(); // linked: mirror the source size, lock the spins
 	void populate_video_encoder_combo();
 	void populate_audio_encoder_combo();
 	void populate_rate_control_combo(obs_properties_t *props = nullptr);
@@ -78,6 +80,7 @@ private:
 
 	QLineEdit *name_edit_ = nullptr;
 	QComboBox *scene_combo_ = nullptr;
+	QComboBox *size_source_combo_ = nullptr;
 	QSpinBox *w_spin_ = nullptr;
 	QSpinBox *h_spin_ = nullptr;
 	QSpinBox *fps_num_spin_ = nullptr;

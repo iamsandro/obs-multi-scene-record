@@ -3,6 +3,8 @@
 #include "plugin-main.hpp"
 #include "ui-dock.hpp"
 
+#include <cstring>
+#include <cmath>
 #include <obs.h>
 #include <obs-module.h>
 #include <util/platform.h>
@@ -571,6 +573,130 @@ void apply_encoder_settings(obs_data_t *s, const std::string &enc_id, const Scen
 // slot's. fetch_scene_source / apply_encoder_settings / apply_family_presets /
 // rc_util are reused from above.
 
+namespace size_link {
+
+static uint32_t encoder_safe(float v, uint32_t max)
+{
+	// NV12 needs even dimensions; same limits as the editor's spin boxes.
+	uint32_t n = v > 0.0f ? (uint32_t)(v + 0.5f) : 0;
+	n = n < 64 ? 64 : (n > max ? max : n);
+	return n & ~1u;
+}
+
+struct EnumCtx {
+	std::vector<BrowserItem> *out;
+	float sx = 1.0f;
+	float sy = 1.0f;
+};
+
+static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *ctx = static_cast<EnumCtx *>(param);
+	vec2 scale;
+	obs_sceneitem_get_scale(item, &scale);
+
+	if (obs_sceneitem_is_group(item)) {
+		EnumCtx child{ctx->out, ctx->sx * std::fabs(scale.x), ctx->sy * std::fabs(scale.y)};
+		obs_sceneitem_group_enum_items(item, enum_item, &child);
+		return true;
+	}
+
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	const char *id = src ? obs_source_get_unversioned_id(src) : nullptr;
+	if (!id || strcmp(id, "browser_source") != 0)
+		return true;
+
+	const uint32_t w = obs_source_get_width(src);
+	const uint32_t h = obs_source_get_height(src);
+	if (!w || !h)
+		return true;
+
+	// Computed by hand instead of reading the item's cached box: OBS only
+	// refreshes that cache while the scene is being rendered.
+	float fw, fh;
+	if (obs_sceneitem_get_bounds_type(item) != OBS_BOUNDS_NONE) {
+		vec2 bounds;
+		obs_sceneitem_get_bounds(item, &bounds);
+		fw = bounds.x;
+		fh = bounds.y;
+	} else {
+		obs_sceneitem_crop crop;
+		obs_sceneitem_get_crop(item, &crop);
+		fw = ((float)w - (float)(crop.left + crop.right)) * std::fabs(scale.x);
+		fh = ((float)h - (float)(crop.top + crop.bottom)) * std::fabs(scale.y);
+	}
+
+	BrowserItem b;
+	const char *uuid = obs_source_get_uuid(src);
+	const char *name = obs_source_get_name(src);
+	b.uuid = uuid ? uuid : "";
+	b.name = name ? name : "";
+	b.width = encoder_safe(fw * ctx->sx, 7680);
+	b.height = encoder_safe(fh * ctx->sy, 4320);
+	ctx->out->push_back(std::move(b));
+	return true;
+}
+
+std::vector<BrowserItem> list_browsers(const std::string &scene_name)
+{
+	std::vector<BrowserItem> out;
+	obs_source_t *src = fetch_scene_source(scene_name);
+	if (!src)
+		return out;
+	EnumCtx ctx{&out};
+	obs_scene_enum_items(obs_scene_from_source(src), enum_item, &ctx);
+	obs_source_release(src);
+	return out;
+}
+
+// Finds the linked source among the scene's browsers: UUID first, then name.
+static bool resolve(const SceneSlot::Config &cfg, BrowserItem &out)
+{
+	if (cfg.size_source_uuid.empty() && cfg.size_source_name.empty())
+		return false;
+	bool found = false;
+	for (auto &b : list_browsers(cfg.scene_name)) {
+		if (!cfg.size_source_uuid.empty() && b.uuid == cfg.size_source_uuid) {
+			out = b;
+			return true;
+		}
+		if (!found && b.name == cfg.size_source_name) {
+			out = b;
+			found = true;
+		}
+	}
+	return found;
+}
+
+bool apply(SceneSlot::Config &cfg)
+{
+	BrowserItem hit;
+	if (!resolve(cfg, hit) || (hit.width == cfg.width && hit.height == cfg.height))
+		return false;
+	cfg.width = hit.width;
+	cfg.height = hit.height;
+	return true;
+}
+
+bool resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height)
+{
+	BrowserItem hit;
+	if (!resolve(cfg, hit))
+		return false;
+	obs_source_t *src = obs_get_source_by_name(hit.name.c_str());
+	if (!src)
+		return false;
+	obs_data_t *d = obs_data_create();
+	obs_data_set_int(d, "width", width);
+	obs_data_set_int(d, "height", height);
+	obs_source_update(src, d); // merges: every other browser setting is kept
+	obs_data_release(d);
+	obs_source_release(src);
+	return true;
+}
+
+} // namespace size_link
+
 bool SharedEncoder::build(const SceneSlot::Config &cfg)
 {
 	// (1) scene source + "showing" reference.
@@ -737,6 +863,47 @@ void SceneSlot::update_config(const Config &c)
 		start();
 }
 
+bool SceneSlot::sync_linked_size()
+{
+	if (running_.load())
+		return false;
+	Config c;
+	{
+		std::lock_guard<std::mutex> lk(slot_mtx_);
+		if (cfg_.size_source_uuid.empty() && cfg_.size_source_name.empty())
+			return false;
+		c = cfg_;
+	}
+	// Source lookups run without slot_mtx_ held.
+	if (!size_link::apply(c))
+		return false;
+	std::lock_guard<std::mutex> lk(slot_mtx_);
+	// Drop the result if the slot was edited meanwhile; the next tick retries.
+	if (cfg_.size_source_uuid != c.size_source_uuid || cfg_.scene_name != c.scene_name)
+		return false;
+	cfg_.width = c.width;
+	cfg_.height = c.height;
+	blog(LOG_INFO, "[multi-scene-rec] '%s': size now follows '%s': %ux%u", cfg_.name.c_str(),
+	     cfg_.size_source_name.c_str(), cfg_.width, cfg_.height);
+	return true;
+}
+
+bool SceneSlot::set_size_preset(uint32_t width, uint32_t height)
+{
+	std::lock_guard<std::mutex> lk(slot_mtx_);
+	if (running_.load())
+		return false;
+	if (height > width) {
+		cfg_.portrait_width = width;
+		cfg_.portrait_height = height;
+	}
+	if (cfg_.size_source_uuid.empty() && cfg_.size_source_name.empty()) {
+		cfg_.width = width;
+		cfg_.height = height;
+	}
+	return true;
+}
+
 void SceneSlot::set_enabled(bool enabled)
 {
 	// Feature 019 (research D4): flip ONLY the flag under slot_mtx_ — the
@@ -753,6 +920,9 @@ void SceneSlot::set_enabled(bool enabled)
 
 bool SceneSlot::start()
 {
+	// Pick up a browser resize made since the last periodic sync.
+	sync_linked_size();
+
 	bool expected = false;
 	if (!running_.compare_exchange_strong(expected, true))
 		return true;
@@ -810,6 +980,7 @@ bool SceneSlot::start()
 			running_.store(false);
 			return false;
 		}
+		size_link::apply(owner_cfg);
 	} else {
 		group_key = snapshot.id;
 		owner_cfg = snapshot;

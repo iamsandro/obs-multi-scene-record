@@ -11,6 +11,9 @@
 #include <QCheckBox>
 #include <QMessageBox>
 #include <QTimer>
+#include <QToolButton>
+#include <QMenu>
+#include <QAction>
 #include <QBrush>
 #include <QColor>
 #include <QSettings>
@@ -88,10 +91,30 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	save_btn_ = new QPushButton("Save replay");
 	stats_chk_ = new QCheckBox("Show stats");
 
+	orient_btn_ = new QToolButton;
+	orient_btn_->setText("Horizontal / Vertical");
+	orient_btn_->setToolTip("Switch the selected slot between horizontal and vertical.\n"
+				"Use the arrow to pick a size.");
+	orient_btn_->setPopupMode(QToolButton::MenuButtonPopup);
+	orient_btn_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+	auto *size_menu = new QMenu(orient_btn_);
+	struct Preset {
+		const char *label;
+		uint32_t w, h;
+	};
+	for (const Preset &p : {Preset{"Horizontal 1920x1080", 1920, 1080}, Preset{"Vertical 810x1080", 810, 1080},
+				Preset{"Vertical 720x960", 720, 960}, Preset{"Vertical 540x960", 540, 960}}) {
+		const uint32_t w = p.w, h = p.h;
+		connect(size_menu->addAction(p.label), &QAction::triggered, this, [this, w, h]() { apply_size(w, h); });
+	}
+	orient_btn_->setMenu(size_menu);
+	connect(orient_btn_, &QToolButton::clicked, this, [this]() { toggle_orientation(); });
+
 	auto *row1 = new QHBoxLayout;
 	row1->addWidget(add_btn_);
 	row1->addWidget(edit_btn_);
 	row1->addWidget(rm_btn_);
+	row1->addWidget(orient_btn_);
 
 	auto *row2 = new QHBoxLayout;
 	row2->addWidget(start_btn_);
@@ -118,6 +141,14 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	stats_timer_->setInterval(1000);
 	connect(stats_timer_, &QTimer::timeout, this, &MultiSceneRecordDock::refresh_stats);
 
+	size_timer_ = new QTimer(this);
+	size_timer_->setInterval(1000);
+	connect(size_timer_, &QTimer::timeout, this, [this]() {
+		if (SlotManager::instance().sync_linked_sizes())
+			refresh();
+	});
+	size_timer_->start();
+
 	// Restore user preference. Default ON. blockSignals so the initial
 	// setChecked doesn't bounce through on_stats_toggled.
 	stats_enabled_ = load_pref_stats_enabled();
@@ -134,10 +165,66 @@ int MultiSceneRecordDock::current_row() const
 	return table_->currentRow();
 }
 
+int MultiSceneRecordDock::target_row() const
+{
+	const int row = current_row();
+	return row < 0 && table_->rowCount() == 1 ? 0 : row;
+}
+
+void MultiSceneRecordDock::toggle_orientation()
+{
+	const auto items = SlotManager::instance().snapshot_slots().items;
+	const int row = target_row();
+	if (row < 0 || row >= (int)items.size()) {
+		QMessageBox::information(this, "Horizontal / Vertical", "Select a slot first.");
+		return;
+	}
+	SceneSlot::Config c = items[(size_t)row]->config();
+	// A slot that borrows an encoder shows its owner's size.
+	SceneSlot::Config owner;
+	if (!c.shared_encoder_slot_id.empty() &&
+	    SlotManager::instance().config_by_slot_id(c.shared_encoder_slot_id, owner))
+		c = owner;
+	if (c.width >= c.height)
+		apply_size(c.portrait_width, c.portrait_height);
+	else
+		apply_size(1920, 1080);
+}
+
+void MultiSceneRecordDock::apply_size(uint32_t width, uint32_t height)
+{
+	auto &mgr = SlotManager::instance();
+	const auto items = mgr.snapshot_slots().items;
+	const int row = target_row();
+	if (row < 0 || row >= (int)items.size()) {
+		QMessageBox::information(this, "Horizontal / Vertical", "Select a slot first.");
+		return;
+	}
+	switch (mgr.apply_size_preset(items[(size_t)row]->config().id, width, height)) {
+	case SlotManager::SizePresetResult::Recording:
+		QMessageBox::information(this, "Horizontal / Vertical",
+					 "This scene is being recorded. Stop the slot before changing its size.");
+		break;
+	case SlotManager::SizePresetResult::NotFound:
+		QMessageBox::warning(this, "Horizontal / Vertical",
+				     "The linked browser source was not found in the slot's scene.");
+		break;
+	case SlotManager::SizePresetResult::Ok:
+		// OBS applies the browser's new size on its next frame.
+		QTimer::singleShot(150, this, [this]() {
+			SlotManager::instance().sync_linked_sizes();
+			refresh();
+		});
+		break;
+	}
+}
+
 void MultiSceneRecordDock::stop_timer()
 {
 	if (stats_timer_)
 		stats_timer_->stop();
+	if (size_timer_)
+		size_timer_->stop();
 }
 
 MultiSceneRecordDock::~MultiSceneRecordDock()
