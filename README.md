@@ -21,19 +21,6 @@ An OBS Studio plugin that lets you record and clip from multiple scenes simultan
 The dock is in Spanish. The slot configuration window is still in English.
 
 ---
-## Support:
-> The links and text in this section belong to the original author, Toni19944.
-
-If you feel like supporting the development, you can do so via ko-fi:  
-https://ko-fi.com/tonisins -- if you put "github" in the message I know to use the money directly towards my Claude subscription lol. If not, then I'll just use it for... idk, coffee I guess since I don't drink beer anymore.
-
-## Why this exists
-
-You ever been in that situation where you go "man, I wish I could record while streaming without having my overlays on the recording"? Well, source-record already handles that basically, and is a great plugin for it. Then someone with a very specific request appeared on Reddit and no matter what existing plugin combos I'd use, I couldn't achieve the desired result. So here we are; now you can record and clip separately any scene you want with any overlays/cameras/anything you have in there.  
-> - "Slots" in this plugin are completely separate from you main stream/recording. 
-Shared encoder option does exist in this plugin, but you can only select the encoder of another existing "slot". So if you want to re-use existing encoder it's best to use only the plugin for recording to reduce encoder overhead. Using main obs recording output with this plugin will always result in one unnecessary encoder instance since that main output is fully separated from the plugin and can't be shared. 
-
----
 
 ## Features
 
@@ -130,10 +117,25 @@ If you monitor everything from one scene, add your browsers there with **Add Exi
 
 - Slots share OBS's global audio mix — audio routing is configured via OBS's Advanced Audio Properties as usual
 - MP4 replay buffers are not recoverable if OBS crashes before the clip is saved. MKV doesn't have this problem — prefer MKV if you're using replay-buffer-only mode
+- Slots are completely separate from OBS's main stream and recording. A slot can only share the encoder of another slot, not OBS's main one, so recording with both at once always uses an extra encoder
 - Each active slot costs additional encode overhead — plan your encoder choices accordingly. This is also why shared encoder exists.
   - example with 3 slots:  
   - Without shared encoder: 3 encode passes per frame
   - With shared encoder (slots 2+3 depend on slot 1): 1 encode pass per frame, 3 file writers
 
 ---
-## This plugin was mainly created using Claude Code + Spec-kit. I'm not a prosessional programmer by ANY metrics, I don't know shit about fuck. Plugin is provided as is, as per license, without any implied warranty. I wish I was in a state in life where I could confidently say that I know every line of code in here, but I'm not. I am working towards it tho. Contributions are always welcome, and greatly appreciated. 
+
+## Support this fork
+
+If the changes in this fork are useful to you, you can support my work on Ko-fi:
+https://ko-fi.com/iamsandro
+
+To support the original plugin, visit [Toni19944's repository](https://github.com/Toni19944/obs-multi-scene-record).
+
+---
+
+## Credits and license
+
+Original plugin by [Toni19944](https://github.com/Toni19944/obs-multi-scene-record), created mainly with Claude Code and Spec Kit. This fork builds on that work.
+
+Licensed under the GNU General Public License v2. See [LICENSE](LICENSE). Provided as is, without any warranty.
