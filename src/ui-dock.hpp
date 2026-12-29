@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 class QTableWidget;
@@ -48,6 +49,11 @@ private:
 	// the slot's true state (rapid-toggle convergence).
 	void on_enabled_toggled(int row, bool checked);
 
+	// Selects the row of the slot that records the source selected in the
+	// OBS preview. Acts only when that selection changes, so rows picked by
+	// hand in the dock are not overridden.
+	void follow_canvas_selection();
+
 	// Orientation button. toggle flips horizontal <-> the slot's last
 	// vertical preset; the menu applies an explicit size.
 	void toggle_orientation();
@@ -69,6 +75,8 @@ private:
 	QToolButton *orient_btn_ = nullptr;
 	QCheckBox *stats_chk_ = nullptr;
 	QTimer *stats_timer_ = nullptr;
+	QTimer *selection_timer_ = nullptr;
+	std::string last_canvas_uuid_;
 	QTimer *size_timer_ = nullptr; // follows linked browser sources
 
 	bool stats_enabled_ = true;

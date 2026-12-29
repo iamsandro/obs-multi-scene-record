@@ -2,6 +2,9 @@
 #include "ui-slot-editor.hpp"
 #include "manager.hpp"
 
+#include <obs.h>
+#include <obs-frontend-api.h>
+
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QTableWidget>
@@ -141,6 +144,13 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	stats_timer_->setInterval(1000);
 	connect(stats_timer_, &QTimer::timeout, this, &MultiSceneRecordDock::refresh_stats);
 
+	// Polled instead of hooked to scene signals: those fire on arbitrary
+	// threads and would need reconnecting on every scene change.
+	selection_timer_ = new QTimer(this);
+	selection_timer_->setInterval(200);
+	connect(selection_timer_, &QTimer::timeout, this, &MultiSceneRecordDock::follow_canvas_selection);
+	selection_timer_->start();
+
 	size_timer_ = new QTimer(this);
 	size_timer_->setInterval(1000);
 	connect(size_timer_, &QTimer::timeout, this, [this]() {
@@ -163,6 +173,84 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 int MultiSceneRecordDock::current_row() const
 {
 	return table_->currentRow();
+}
+
+namespace {
+struct CanvasSelection {
+	int count = 0;
+	std::string uuid;
+	std::string scene_name; // set when the selected source is itself a scene
+};
+
+bool collect_selected(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *sel = static_cast<CanvasSelection *>(param);
+	if (obs_sceneitem_is_group(item))
+		obs_sceneitem_group_enum_items(item, collect_selected, param);
+	if (!obs_sceneitem_selected(item))
+		return true;
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	const char *uuid = src ? obs_source_get_uuid(src) : nullptr;
+	if (!uuid)
+		return true;
+	++sel->count;
+	sel->uuid = uuid;
+	const char *name = obs_source_get_name(src);
+	sel->scene_name = obs_scene_from_source(src) && name ? name : "";
+	return true;
+}
+} // namespace
+
+void MultiSceneRecordDock::follow_canvas_selection()
+{
+	if (!isVisible())
+		return;
+	// Studio mode edits the preview scene; otherwise it is the live one.
+	obs_source_t *scene = obs_frontend_get_current_preview_scene();
+	if (!scene)
+		scene = obs_frontend_get_current_scene();
+	if (!scene)
+		return;
+	CanvasSelection sel;
+	if (obs_scene_t *sc = obs_scene_from_source(scene))
+		obs_scene_enum_items(sc, collect_selected, &sel);
+	obs_source_release(scene);
+
+	// Nothing or several sources selected: ambiguous, keep the current row.
+	const std::string uuid = sel.count == 1 ? sel.uuid : std::string();
+	if (uuid == last_canvas_uuid_)
+		return;
+	last_canvas_uuid_ = uuid;
+	if (uuid.empty())
+		return;
+
+	// Best match first: slot linked to this browser, slot recording the
+	// selected (nested) scene, slot whose scene contains this browser.
+	const auto items = SlotManager::instance().snapshot_slots().items;
+	int best = -1, best_rank = 3;
+	for (int i = 0; i < (int)items.size() && i < table_->rowCount(); ++i) {
+		const auto &c = items[(size_t)i]->config();
+		int rank = 3;
+		if (c.size_source_uuid == uuid) {
+			rank = 0;
+		} else if (!sel.scene_name.empty()) {
+			if (c.scene_name == sel.scene_name)
+				rank = 1;
+		} else {
+			for (const auto &b : size_link::list_browsers(c.scene_name))
+				if (b.uuid == uuid)
+					rank = 2;
+		}
+		// On a tie keep the row the user is already on.
+		if (rank < best_rank || (rank < 3 && rank == best_rank && i == current_row())) {
+			best = i;
+			best_rank = rank;
+		}
+	}
+	if (best >= 0 && best != current_row()) {
+		table_->selectRow(best);
+		table_->scrollToItem(table_->item(best, COL_NAME));
+	}
 }
 
 int MultiSceneRecordDock::target_row() const
@@ -223,6 +311,8 @@ void MultiSceneRecordDock::stop_timer()
 {
 	if (stats_timer_)
 		stats_timer_->stop();
+	if (selection_timer_)
+		selection_timer_->stop();
 	if (size_timer_)
 		size_timer_->stop();
 }
