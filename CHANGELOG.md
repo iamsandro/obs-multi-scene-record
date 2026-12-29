@@ -20,6 +20,40 @@ following section headings as applicable:
 - **Performance** — measurable performance/stability improvements with no
   behaviour change.
 
+## [Unreleased]
+
+### Added
+
+- **Match size to browser** in the slot editor: the slot's resolution follows a
+  browser source of its scene. Changes made while recording apply after the
+  slot stops.
+- Horizontal, vertical and size controls on every row. They resize the linked
+  browser source and the slot together.
+- Optional per-slot **pause / resume**, off by default. Refused while another
+  running slot shares the same video encoder.
+- Dock settings: pause button, list of recording sizes, and the default size
+  for each orientation.
+- Selecting a browser in the OBS preview selects its slot, and the reverse.
+
+### Changed
+
+- Redesigned dock: one row per slot with its own controls, scene name as the
+  title, and elapsed time while recording. The dock is now in Spanish.
+- **Stop all** asks for confirmation when more than one slot is recording.
+- A slot must be stopped before it can be configured, disabled or removed.
+- Starting all slots from the dock no longer makes slots added later start on
+  their own.
+
+### Removed
+
+- The checkbox column and the **Show stats** option. Slots are disabled from
+  the row menu, and the stats are in the row's tooltip.
+
+### Fixed
+
+- The dock was hidden and floating after every OBS restart. It is now created
+  before OBS restores the saved layout.
+
 ## [0.7.3]
 
 ### Added

@@ -2,11 +2,28 @@
 
 An OBS Studio plugin that lets you record and clip from multiple scenes simultaneously — independent outputs, independent replay buffers, all running in the background while you stream from just one scene.
 
-![preview](multi_scene_record_dock.png)
-![preview](multi_scene_record_conf.png)
+> This is a fork of [Toni19944/obs-multi-scene-record](https://github.com/Toni19944/obs-multi-scene-record), based on v0.7.3. See [What this fork adds](#what-this-fork-adds).
+
+![Dock panel](multi_scene_record_dock.png)
+![Slot configuration](multi_scene_record_conf.png)
+
+---
+
+## What this fork adds
+
+- **The dock stays where you put it.** It used to come back hidden and floating every time OBS restarted.
+- **Redesigned dock.** Each slot is a row with its own record/stop, orientation and size controls. The scene name is the title, with the linked browser and audio track underneath, and the elapsed time while recording.
+- **Slot size linked to a browser source.** Resize the browser and the slot follows. No need to type the resolution twice.
+- **Horizontal / vertical in one click.** Resizes the linked browser and the slot together. You choose the available sizes and the default for each orientation.
+- **Pause and resume per slot.** Optional, off by default.
+- **Selection in sync with the preview.** Click a browser in OBS and its slot gets selected, and the other way around. Handy with a "master" scene that contains the browsers of all your other scenes.
+
+The dock is in Spanish. The slot configuration window is still in English.
 
 ---
 ## Support:
+> The links and text in this section belong to the original author, Toni19944.
+
 If you feel like supporting the development, you can do so via ko-fi:  
 https://ko-fi.com/tonisins -- if you put "github" in the message I know to use the money directly towards my Claude subscription lol. If not, then I'll just use it for... idk, coffee I guess since I don't drink beer anymore.
 
@@ -37,22 +54,32 @@ Shared encoder option does exist in this plugin, but you can only select the enc
 - Per-slot container format (MKV, MP4, MOV, FLV, TS)
 - Per-slot replay buffer duration
 - Per-slot hotkeys — toggle recording and save replay independently for each slot
-  - Toggling per-slot state via UI instead of a hotkey works from the leftmost column of the dock; that one where it says "off" by default :)
-- Stats display — frames, dropped frames, live bitrate per slot, toggleable (polling stops when disabled)
-- Full persistence — slot configs saved and restored per scene collection
+  - From the dock, use the round red button on the slot's row
+- Per-slot pause and resume, saved as a single file without the paused part (optional)
+- Slot size linked to a browser source, with an editable list of sizes
+- Stats — hover a row to see frames, dropped frames and live bitrate; dropped frames also show up on the row itself
+- Full persistence — slot configs saved and restored per scene collection; dock settings are shared by all of them
 - Dockable UI panel
 
 ---
 
 ## Installation
 
-### Option 1 — Download (recommended)
+### Option 1 — Download the build from GitHub Actions
 
-Grab the latest release from the [Releases](../../releases) page. Extract the zip and drop the contents into your OBS plugins folder:
+You need to be signed in to GitHub.
 
-- **Windows:** `C:\Program Files\obs-studio\obs-plugins\64bit\`
+1. Open the [Actions](../../actions) tab and pick the latest successful **main push run**.
+2. Under **Artifacts**, download the one with **windows-x64** in its name and extract it.
+3. Close OBS.
+4. Copy `multi-scene-record.dll` over the one you already have. It is in one of these folders:
+   - `C:\Program Files\obs-studio\obs-plugins\64bit\`
+   - `C:\ProgramData\obs-studio\plugins\multi-scene-record\bin\64bit\`
+5. Open OBS. The plugin shows up as a dockable panel under **Docks**.
 
-Restart OBS. The plugin shows up as a dockable panel under **Docks**.
+Keep the DLL in only one of those folders, otherwise the plugin may load twice. If this is your first install, copy the whole extracted `multi-scene-record` folder to `C:\ProgramData\obs-studio\plugins\`.
+
+The [original releases](https://github.com/Toni19944/obs-multi-scene-record/releases) don't include the changes of this fork.
 
 > **Platform note:** This plugin has only been tested on Windows. Linux and macOS are untested — it may or may not work, and there's no guarantee of support for those platforms at this time.
 
@@ -64,12 +91,38 @@ See [BUILD.md](BUILD.md) for full instructions.
 
 ## Usage
 
-1. Open the dock via **Docks → Multi Scene Record**
-2. Click **Add** to create a slot — pick your scene, resolution, encoder, output path, etc.
-3. Enable replay buffer per slot if you want clipping without a continuous file
-4. Assign hotkeys in OBS Settings → Hotkeys — each slot gets its own toggle and save-replay hotkey
-5. Hit **Start all** or start slots individually
-6. Save clips via hotkey or the **Save replay** button in the dock
+1. Open the dock via **Docks → Multi-Scene Record** and place it where you want it.
+2. Click **+ Agregar** (add) to create a slot — pick your scene, encoder, output path, audio track, etc.
+3. If the scene has a browser source, choose it in **Match size to browser**. The slot will take its size from it.
+4. Record:
+   - The **red circle** on a row starts that slot, and the **red square** stops it.
+   - **Grabar todo** (record all) starts every slot. When some are already running it becomes **Grabar los demás** (record the rest).
+   - **Detener todo** (stop all) asks for confirmation if more than one slot is recording.
+5. Enable the replay buffer in a slot's configuration if you want clipping without a continuous file.
+6. Assign hotkeys in OBS Settings → Hotkeys — each slot gets its own toggle and save-replay hotkey.
+
+The **⋯** menu on each row has **Configurar** (configure), **Guardar replay** (save replay, only if the slot has a replay buffer), **Desactivar slot** (disable) and **Eliminar** (delete). A disabled slot can't be started from the dock or from a hotkey.
+
+### Recording sizes
+
+The horizontal and vertical icons apply the default size for that orientation. The size button next to them lists all the available sizes.
+
+To add or remove sizes, or change the defaults, open **Ajustes** (settings, the sliders icon at the top right). The built-in sizes are 1920x1080, 810x1080, 720x960 and 540x960.
+
+- With a linked browser, both the browser source and the slot are resized. Without one, only the slot is.
+- The size can't be changed while the scene is being recorded by a slot.
+- The slot uses the size the browser has **in its scene**. If you scaled it there, the slot gets the scaled size. Odd values are rounded down to even ones.
+- Slots record from the top left corner of the scene, so keep the browser at position 0, 0.
+
+### Pausing
+
+Turn it on in **Ajustes → Mostrar el botón de pausa en cada slot** (show the pause button on every slot).
+
+Pausing works on the video encoder, so **each slot needs its own encoder**. If two slots share one and both are recording, the plugin won't let you pause them.
+
+### Master scene
+
+If you monitor everything from one scene, add your browsers there with **Add Existing**, not as copies. Selecting a browser in that scene then selects its slot, and clicking a row selects its browser. You can scale and arrange them freely in the master scene: the recording uses the size from each slot's own scene.
 
 ---
 
