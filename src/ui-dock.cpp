@@ -5,144 +5,551 @@
 #include <obs.h>
 #include <obs-frontend-api.h>
 
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QTableWidget>
-#include <QTableWidgetItem>
-#include <QHeaderView>
-#include <QPushButton>
+#include <QAction>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QListWidget>
+#include <QSettings>
+#include <QSpinBox>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
+#include <QPushButton>
+#include <QScrollArea>
 #include <QTimer>
 #include <QToolButton>
-#include <QMenu>
-#include <QAction>
-#include <QBrush>
-#include <QColor>
-#include <QSettings>
+#include <QVBoxLayout>
 
-enum Col {
-	// Feature 019 (FR-001): leftmost enable/disable checkbox; every other
-	// column shifts one right. This enum is the single source of column
-	// indices, so the shift is complete here.
-	COL_ENABLED = 0,
-	COL_STATE,
-	COL_NAME,
-	COL_SCENE,
-	COL_RES,
-	COL_ENC,
-	COL_FRAMES,
-	COL_DROPPED,
-	COL_KBPS,
-	COL_REPLAY,
-	COL_COUNT
-};
+#include <algorithm>
+#include <memory>
 
-static QTableWidgetItem *mk_item(const QString &s)
+namespace {
+
+const std::vector<SlotSize> kBuiltinSizes = {{1920, 1080}, {810, 1080}, {720, 960}, {540, 960}};
+
+const QColor kRed(232, 72, 72);
+const QColor kAmber(230, 160, 50);
+
+enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings };
+
+// Painted rather than taken from a font or theme, so the icons look the same
+// with every OBS theme and system font.
+QIcon glyph(Glyph g, const QColor &color)
 {
-	auto *it = new QTableWidgetItem(s);
-	it->setFlags(it->flags() & ~Qt::ItemIsEditable);
-	return it;
+	QPixmap pm(48, 48);
+	pm.fill(Qt::transparent);
+	QPainter p(&pm);
+	p.setRenderHint(QPainter::Antialiasing);
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	switch (g) {
+	case Glyph::Record:
+		p.drawEllipse(9, 9, 30, 30);
+		break;
+	case Glyph::Stop:
+		p.drawRoundedRect(11, 11, 26, 26, 3, 3);
+		break;
+	case Glyph::Pause:
+		p.drawRoundedRect(12, 10, 9, 28, 2, 2);
+		p.drawRoundedRect(27, 10, 9, 28, 2, 2);
+		break;
+	case Glyph::Resume: {
+		const QPoint tri[] = {{14, 9}, {39, 24}, {14, 39}};
+		p.drawPolygon(tri, 3);
+		break;
+	}
+	case Glyph::Settings: // sliders
+		for (int i = 0; i < 3; ++i) {
+			const int y = 12 + i * 12, knob = i == 1 ? 30 : 16;
+			p.drawRect(6, y - 1, 36, 3);
+			p.drawEllipse(knob - 5, y - 5, 11, 11);
+		}
+		break;
+	case Glyph::Horizontal:
+	case Glyph::Vertical:
+		p.setBrush(Qt::NoBrush);
+		p.setPen(QPen(color, 4));
+		if (g == Glyph::Horizontal)
+			p.drawRoundedRect(5, 13, 38, 22, 3, 3);
+		else
+			p.drawRoundedRect(13, 5, 22, 38, 3, 3);
+		break;
+	}
+	return QIcon(pm);
 }
 
-static QString fmt_bytes_rate(double kbps)
+QToolButton *icon_button(const QString &tip)
 {
-	if (kbps <= 0.0)
-		return "--";
-	if (kbps >= 1000.0)
-		return QString::number(kbps / 1000.0, 'f', 2) + " Mbps";
-	if (kbps >= 100.0)
-		return QString::number(kbps, 'f', 0) + " kbps";
-	return QString::number(kbps, 'f', 1) + " kbps";
+	auto *b = new QToolButton;
+	b->setFixedSize(28, 28);
+	b->setIconSize(QSize(18, 18));
+	b->setToolTip(tip);
+	b->setAccessibleName(tip);
+	return b;
 }
 
-// ITEM C: COL_STATE cell-widget styling. Keeps the original visual semantics
-// (running = red 220,80,80; stopped = gray 140,140,140) on a flat,
-// label-looking button so the only change is that the cell is now clickable.
-static QString state_btn_style(bool running)
+QString size_text(uint32_t w, uint32_t h)
 {
-	const char *col = running ? "rgb(220,80,80)" : "rgb(140,140,140)";
-	return QString("QPushButton{border:none;background:transparent;"
-		       "font-weight:bold;color:%1;}")
-		.arg(col);
+	return QString("%1x%2").arg(w).arg(h);
 }
 
-static QString state_btn_text(bool running, bool replay_only)
+// "WxH" back to a size; empty on anything the encoder could not take.
+SlotSize parse_size(const QString &text)
 {
-	return running ? (replay_only ? "RPL" : "REC") : "off";
+	const QStringList p = text.split('x');
+	if (p.size() != 2)
+		return {};
+	const SlotSize s{p[0].toUInt(), p[1].toUInt()};
+	const bool ok = s.w >= 64 && s.w <= 7680 && s.h >= 64 && s.h <= 4320 && s.w % 2 == 0 && s.h % 2 == 0;
+	return ok ? s : SlotSize{};
 }
+
+// The preferred size if it is listed with that orientation, else the first one.
+SlotSize pick_default(const std::vector<SlotSize> &sizes, const SlotSize &want, bool horizontal)
+{
+	SlotSize first;
+	for (const auto &s : sizes) {
+		if (s.horizontal() != horizontal)
+			continue;
+		if (s == want)
+			return s;
+		if (!first.w)
+			first = s;
+	}
+	return first;
+}
+
+QString time_text(uint64_t ms)
+{
+	const uint64_t s = ms / 1000;
+	const QString mm_ss = QString("%1:%2").arg(s / 60 % 60, 2, 10, QChar('0')).arg(s % 60, 2, 10, QChar('0'));
+	return s >= 3600 ? QString("%1:%2").arg(s / 3600).arg(mm_ss) : mm_ss;
+}
+
+QString tracks_text(uint32_t mask)
+{
+	QStringList on;
+	for (int i = 0; i < 6; ++i)
+		if (mask & (1u << i))
+			on << QString::number(i + 1);
+	return on.isEmpty() ? QString() : (on.size() == 1 ? "Pista " : "Pistas ") + on.join(", ");
+}
+
+std::shared_ptr<SceneSlot> find_slot(const std::string &id)
+{
+	for (auto &s : SlotManager::instance().snapshot_slots().items)
+		if (s->config().id == id)
+			return s;
+	return nullptr;
+}
+
+// Size actually recorded: a slot that borrows an encoder uses its owner's.
+SceneSlot::Config video_config(const SceneSlot::Config &c)
+{
+	SceneSlot::Config owner;
+	if (!c.shared_encoder_slot_id.empty() &&
+	    SlotManager::instance().config_by_slot_id(c.shared_encoder_slot_id, owner))
+		return owner;
+	return c;
+}
+
+// The scene being edited: preview in studio mode, otherwise the live one.
+obs_source_t *edited_scene()
+{
+	obs_source_t *s = obs_frontend_get_current_preview_scene();
+	return s ? s : obs_frontend_get_current_scene();
+}
+
+} // namespace
+
+// =============================================================================
+// settings
+// =============================================================================
+
+DockSettings DockSettings::load()
+{
+	QSettings q("OBS Studio", "multi-scene-record");
+	DockSettings d;
+	d.allow_pause = q.value("dock/allow_pause", false).toBool();
+	for (const QString &t : q.value("dock/sizes").toStringList()) {
+		const SlotSize s = parse_size(t);
+		if (s.w && std::find(d.sizes.begin(), d.sizes.end(), s) == d.sizes.end())
+			d.sizes.push_back(s);
+	}
+	if (d.sizes.empty())
+		d.sizes = kBuiltinSizes;
+	for (const bool horizontal : {true, false})
+		if (!pick_default(d.sizes, {}, horizontal).w)
+			d.sizes.push_back(horizontal ? SlotSize{1920, 1080} : SlotSize{810, 1080});
+	d.default_horizontal =
+		pick_default(d.sizes, parse_size(q.value("dock/default_horizontal", "1920x1080").toString()), true);
+	d.default_vertical =
+		pick_default(d.sizes, parse_size(q.value("dock/default_vertical", "810x1080").toString()), false);
+	return d;
+}
+
+void DockSettings::save() const
+{
+	QSettings q("OBS Studio", "multi-scene-record");
+	QStringList list;
+	for (const auto &s : sizes)
+		list << size_text(s.w, s.h);
+	q.setValue("dock/allow_pause", allow_pause);
+	q.setValue("dock/sizes", list);
+	q.setValue("dock/default_horizontal", size_text(default_horizontal.w, default_horizontal.h));
+	q.setValue("dock/default_vertical", size_text(default_vertical.w, default_vertical.h));
+}
+
+namespace {
+
+// Scenes of the slots that share an encoder, one line per group.
+QStringList shared_encoder_groups()
+{
+	QStringList out;
+	const auto items = SlotManager::instance().snapshot_slots().items;
+	for (auto &owner : items) {
+		QStringList names;
+		for (auto &s : items)
+			if (s->config().shared_encoder_slot_id == owner->config().id)
+				names << QString::fromStdString(s->config().scene_name);
+		if (!names.isEmpty())
+			out << QString::fromStdString(owner->config().scene_name) + ", " + names.join(", ");
+	}
+	return out;
+}
+
+bool edit_settings(QWidget *parent, DockSettings &settings)
+{
+	DockSettings d = settings;
+	QDialog dlg(parent);
+	dlg.setWindowTitle("Ajustes de Multi-Scene Record");
+
+	auto *pause = new QCheckBox(QString::fromUtf8("Mostrar el botón de pausa en cada slot"));
+	pause->setObjectName("msrAllowPause");
+	pause->setChecked(d.allow_pause);
+	auto *pause_note = new QLabel(QString::fromUtf8(
+		"Para pausar un slot sin afectar a otro, cada uno debe tener su propio encoder de video."));
+	pause_note->setWordWrap(true);
+	pause_note->setStyleSheet("color:rgb(150,150,150);");
+	auto *pause_box = new QGroupBox("Pausa");
+	auto *pause_lay = new QVBoxLayout(pause_box);
+	pause_lay->addWidget(pause);
+	pause_lay->addWidget(pause_note);
+
+	QObject::connect(pause, &QCheckBox::toggled, &dlg, [&dlg](bool on) {
+		if (!on)
+			return;
+		QString msg = QString::fromUtf8("La pausa funciona si cada slot tiene su propio encoder de video.\n\n"
+						"Si dos slots comparten encoder y los dos están grabando, el plugin "
+						"no te va a dejar pausarlos.");
+		const QStringList groups = shared_encoder_groups();
+		msg += groups.isEmpty()
+			       ? QString::fromUtf8("\n\nAhora ningún slot comparte encoder: podés usarla en todos.")
+			       : QString::fromUtf8("\n\nEstas escenas comparten encoder ahora:\n%1\n\nPara cambiarlo: "
+						   "menú de la fila, Configurar, Video encoder.")
+					 .arg(groups.join("\n"));
+		QMessageBox::information(&dlg, "Pausa activada", msg);
+	});
+
+	auto *list = new QListWidget;
+	list->setObjectName("msrSizes");
+	list->setMinimumHeight(120);
+	auto *w = new QSpinBox;
+	auto *h = new QSpinBox;
+	w->setObjectName("msrWidth");
+	h->setObjectName("msrHeight");
+	w->setRange(64, 7680);
+	h->setRange(64, 4320);
+	w->setSingleStep(2);
+	h->setSingleStep(2);
+	w->setValue(1280);
+	h->setValue(720);
+	auto *add = new QPushButton("Agregar medida");
+	auto *remove = new QPushButton("Quitar seleccionada");
+	auto *error = new QLabel;
+	error->setObjectName("msrError");
+	error->setWordWrap(true);
+	error->setStyleSheet("color:" + kRed.name() + ";");
+	auto *def_h = new QComboBox;
+	auto *def_v = new QComboBox;
+	def_h->setObjectName("msrDefaultH");
+	def_v->setObjectName("msrDefaultV");
+
+	auto *add_row = new QHBoxLayout;
+	add_row->addWidget(new QLabel("Ancho"));
+	add_row->addWidget(w, 1);
+	add_row->addWidget(new QLabel("Alto"));
+	add_row->addWidget(h, 1);
+	add_row->addWidget(add);
+	auto *defaults = new QFormLayout;
+	defaults->addRow(QString::fromUtf8("El ícono horizontal usa"), def_h);
+	defaults->addRow(QString::fromUtf8("El ícono vertical usa"), def_v);
+	auto *size_box = new QGroupBox(QString::fromUtf8("Medidas de grabación"));
+	auto *size_lay = new QVBoxLayout(size_box);
+	size_lay->addWidget(list);
+	size_lay->addWidget(remove, 0, Qt::AlignLeft);
+	size_lay->addLayout(add_row);
+	size_lay->addWidget(error);
+	size_lay->addLayout(defaults);
+
+	auto repaint = [&]() {
+		d.default_horizontal = pick_default(d.sizes, d.default_horizontal, true);
+		d.default_vertical = pick_default(d.sizes, d.default_vertical, false);
+		const int row = list->currentRow();
+		list->clear();
+		def_h->clear();
+		def_v->clear();
+		for (const auto &s : d.sizes) {
+			const QString t = size_text(s.w, s.h);
+			list->addItem(QString(s.horizontal() ? "Horizontal  " : "Vertical  ") + t);
+			(s.horizontal() ? def_h : def_v)->addItem(t);
+		}
+		def_h->setCurrentText(size_text(d.default_horizontal.w, d.default_horizontal.h));
+		def_v->setCurrentText(size_text(d.default_vertical.w, d.default_vertical.h));
+		list->setCurrentRow(std::min(row, list->count() - 1));
+	};
+	repaint();
+
+	QObject::connect(def_h, QOverload<int>::of(&QComboBox::activated), &dlg,
+			 [&](int) { d.default_horizontal = parse_size(def_h->currentText()); });
+	QObject::connect(def_v, QOverload<int>::of(&QComboBox::activated), &dlg,
+			 [&](int) { d.default_vertical = parse_size(def_v->currentText()); });
+	QObject::connect(add, &QPushButton::clicked, &dlg, [&]() {
+		// Video encoding needs even dimensions.
+		const SlotSize s{(uint32_t)w->value() & ~1u, (uint32_t)h->value() & ~1u};
+		if (std::find(d.sizes.begin(), d.sizes.end(), s) != d.sizes.end()) {
+			error->setText(QString::fromUtf8("La medida %1 ya está en la lista.").arg(size_text(s.w, s.h)));
+			return;
+		}
+		error->clear();
+		d.sizes.push_back(s);
+		repaint();
+		list->setCurrentRow(list->count() - 1);
+	});
+	QObject::connect(remove, &QPushButton::clicked, &dlg, [&]() {
+		const int row = list->currentRow();
+		if (row < 0) {
+			error->setText(QString::fromUtf8("Elegí primero una medida de la lista."));
+			return;
+		}
+		const bool horizontal = d.sizes[(size_t)row].horizontal();
+		if (std::count_if(d.sizes.begin(), d.sizes.end(),
+				  [&](const SlotSize &s) { return s.horizontal() == horizontal; }) < 2) {
+			error->setText(QString::fromUtf8("Tiene que quedar al menos una medida %1.")
+					       .arg(horizontal ? "horizontal" : "vertical"));
+			return;
+		}
+		error->clear();
+		d.sizes.erase(d.sizes.begin() + row);
+		repaint();
+	});
+
+	auto *buttons = new QDialogButtonBox;
+	QObject::connect(buttons->addButton("Guardar", QDialogButtonBox::AcceptRole), &QPushButton::clicked, &dlg,
+			 &QDialog::accept);
+	QObject::connect(buttons->addButton("Cancelar", QDialogButtonBox::RejectRole), &QPushButton::clicked, &dlg,
+			 &QDialog::reject);
+
+	auto *lay = new QVBoxLayout(&dlg);
+	lay->addWidget(pause_box);
+	lay->addWidget(size_box);
+	lay->addWidget(buttons);
+	if (dlg.exec() != QDialog::Accepted)
+		return false;
+	d.allow_pause = pause->isChecked();
+	settings = d;
+	return true;
+}
+
+} // namespace
+
+// =============================================================================
+// SlotRow
+// =============================================================================
+
+SlotRow::SlotRow(QWidget *parent) : QFrame(parent)
+{
+	setObjectName("msrSlotRow");
+	setAttribute(Qt::WA_StyledBackground, true);
+
+	rec_btn = icon_button("Grabar");
+	pause_btn = icon_button("Pausar");
+
+	title = new QLabel;
+	subtitle = new QLabel;
+	for (QLabel *l : {title, subtitle}) {
+		l->setTextFormat(Qt::PlainText);
+		l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+		l->setMinimumWidth(60);
+		l->setAttribute(Qt::WA_TransparentForMouseEvents);
+	}
+	QFont bold = title->font();
+	bold.setBold(true);
+	title->setFont(bold);
+	auto *texts = new QVBoxLayout;
+	texts->setContentsMargins(4, 0, 4, 0);
+	texts->setSpacing(1);
+	texts->addWidget(title);
+	texts->addWidget(subtitle);
+
+	horizontal_btn = icon_button("Horizontal");
+	vertical_btn = icon_button("Vertical");
+
+	size_btn = new QToolButton;
+	size_btn->setFixedHeight(28);
+	size_btn->setMinimumWidth(92);
+	size_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+	size_btn->setPopupMode(QToolButton::InstantPopup);
+	size_btn->setToolTip("Elegir medida");
+
+	more_btn = icon_button(QString::fromUtf8("Más opciones"));
+	more_btn->setText(QString::fromUtf8("\xe2\x8b\xaf"));
+	more_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+	more_btn->setPopupMode(QToolButton::InstantPopup);
+	more_btn->setStyleSheet("QToolButton::menu-indicator{image:none;width:0px;}");
+	auto *menu = new QMenu(more_btn);
+	configure_action = menu->addAction("Configurar...");
+	replay_action = menu->addAction("Guardar replay");
+	enable_action = menu->addAction("Desactivar slot");
+	menu->addSeparator();
+	remove_action = menu->addAction("Eliminar...");
+	more_btn->setMenu(menu);
+
+	auto *lay = new QHBoxLayout(this);
+	lay->setContentsMargins(6, 5, 6, 5);
+	lay->setSpacing(4);
+	lay->addWidget(rec_btn);
+	lay->addWidget(pause_btn);
+	lay->addLayout(texts, 1);
+	lay->addWidget(horizontal_btn);
+	lay->addWidget(vertical_btn);
+	lay->addWidget(size_btn);
+	lay->addWidget(more_btn);
+}
+
+void SlotRow::set_texts(const QString &title_text, const QString &subtitle_text)
+{
+	if (title_text == title_text_ && subtitle_text == subtitle_text_)
+		return;
+	title_text_ = title_text;
+	subtitle_text_ = subtitle_text;
+	elide();
+}
+
+void SlotRow::elide()
+{
+	title->setText(title->fontMetrics().elidedText(title_text_, Qt::ElideRight, title->width()));
+	subtitle->setText(subtitle->fontMetrics().elidedText(subtitle_text_, Qt::ElideRight, subtitle->width()));
+}
+
+void SlotRow::set_look(bool selected, bool recording, bool paused, bool enabled)
+{
+	const int look = (selected ? 1 : 0) | (recording ? 2 : 0) | (paused ? 4 : 0) | (enabled ? 8 : 0);
+	if (look == look_)
+		return;
+	look_ = look;
+	setStyleSheet(selected ? "#msrSlotRow{background:rgba(70,120,255,50);border:none;"
+				 "border-left:3px solid rgb(90,140,255);}"
+			       : "#msrSlotRow{background:transparent;border:none;"
+				 "border-left:3px solid transparent;}");
+	title->setStyleSheet(enabled ? "" : "color:rgb(140,140,140);");
+	subtitle->setStyleSheet(QString("color:%1;")
+					.arg(paused      ? kAmber.name()
+					     : recording ? kRed.name()
+							 : QString("rgb(150,150,150)")));
+	const QColor fg = palette().color(QPalette::ButtonText);
+	rec_btn->setIcon(glyph(recording ? Glyph::Stop : Glyph::Record, enabled ? kRed : QColor(120, 120, 120)));
+	rec_btn->setToolTip(!enabled ? "Slot desactivado" : recording ? "Detener" : "Grabar");
+	rec_btn->setAccessibleName(rec_btn->toolTip());
+	pause_btn->setIcon(glyph(paused ? Glyph::Resume : Glyph::Pause, paused      ? kAmber
+									: recording ? fg
+										    : QColor(110, 110, 110)));
+	pause_btn->setToolTip(paused ? "Reanudar" : "Pausar");
+	pause_btn->setAccessibleName(pause_btn->toolTip());
+}
+
+void SlotRow::mousePressEvent(QMouseEvent *e)
+{
+	if (e->button() == Qt::LeftButton)
+		emit clicked();
+	QFrame::mousePressEvent(e);
+}
+
+void SlotRow::mouseDoubleClickEvent(QMouseEvent *e)
+{
+	if (e->button() == Qt::LeftButton)
+		emit double_clicked();
+	e->accept();
+}
+
+void SlotRow::resizeEvent(QResizeEvent *e)
+{
+	QFrame::resizeEvent(e);
+	layout()->activate();
+	elide();
+}
+
+// =============================================================================
+// dock
+// =============================================================================
 
 MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 {
-	table_ = new QTableWidget(0, COL_COUNT, this);
-	table_->setHorizontalHeaderLabels(
-		{"", "", "Name", "Scene", "Res/FPS", "Encoder", "Frames", "Dropped", "Bitrate", "Replay"});
-	table_->verticalHeader()->setVisible(false);
-	table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-	table_->setSelectionMode(QAbstractItemView::SingleSelection);
-	table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-	table_->horizontalHeader()->setStretchLastSection(false);
-	table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-	table_->horizontalHeader()->setSectionResizeMode(COL_NAME, QHeaderView::Stretch);
-	table_->horizontalHeader()->setSectionResizeMode(COL_SCENE, QHeaderView::Stretch);
+	settings_ = DockSettings::load();
 
-	add_btn_ = new QPushButton("Add");
-	edit_btn_ = new QPushButton("Edit");
-	rm_btn_ = new QPushButton("Remove");
-	start_btn_ = new QPushButton("Start selected");
-	stop_btn_ = new QPushButton("Stop selected");
-	save_btn_ = new QPushButton("Save replay");
-	stats_chk_ = new QCheckBox("Show stats");
+	start_all_btn_ = new QPushButton;
+	start_all_btn_->setIcon(glyph(Glyph::Record, kRed));
+	stop_all_btn_ = new QPushButton;
+	stop_all_btn_->setIcon(glyph(Glyph::Stop, kRed));
+	add_btn_ = new QPushButton("+ Agregar");
+	connect(start_all_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_start_all);
+	connect(stop_all_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_stop_all);
+	connect(add_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_add);
 
-	orient_btn_ = new QToolButton;
-	orient_btn_->setText("Horizontal / Vertical");
-	orient_btn_->setToolTip("Switch the selected slot between horizontal and vertical.\n"
-				"Use the arrow to pick a size.");
-	orient_btn_->setPopupMode(QToolButton::MenuButtonPopup);
-	orient_btn_->setToolButtonStyle(Qt::ToolButtonTextOnly);
-	auto *size_menu = new QMenu(orient_btn_);
-	struct Preset {
-		const char *label;
-		uint32_t w, h;
-	};
-	for (const Preset &p : {Preset{"Horizontal 1920x1080", 1920, 1080}, Preset{"Vertical 810x1080", 810, 1080},
-				Preset{"Vertical 720x960", 720, 960}, Preset{"Vertical 540x960", 540, 960}}) {
-		const uint32_t w = p.w, h = p.h;
-		connect(size_menu->addAction(p.label), &QAction::triggered, this, [this, w, h]() { apply_size(w, h); });
-	}
-	orient_btn_->setMenu(size_menu);
-	connect(orient_btn_, &QToolButton::clicked, this, [this]() { toggle_orientation(); });
+	settings_btn_ = icon_button("Ajustes");
+	settings_btn_->setObjectName("msrSettings");
+	settings_btn_->setIcon(glyph(Glyph::Settings, palette().color(QPalette::ButtonText)));
+	connect(settings_btn_, &QToolButton::clicked, this, &MultiSceneRecordDock::on_settings);
 
-	auto *row1 = new QHBoxLayout;
-	row1->addWidget(add_btn_);
-	row1->addWidget(edit_btn_);
-	row1->addWidget(rm_btn_);
-	row1->addWidget(orient_btn_);
+	auto *top = new QHBoxLayout;
+	top->addWidget(start_all_btn_, 1);
+	top->addWidget(stop_all_btn_, 1);
+	top->addWidget(add_btn_);
+	top->addWidget(settings_btn_);
 
-	auto *row2 = new QHBoxLayout;
-	row2->addWidget(start_btn_);
-	row2->addWidget(stop_btn_);
-	row2->addWidget(save_btn_);
-	row2->addStretch();
-	row2->addWidget(stats_chk_);
+	auto *content = new QWidget;
+	rows_layout_ = new QVBoxLayout(content);
+	rows_layout_->setContentsMargins(0, 0, 0, 0);
+	rows_layout_->setSpacing(2);
+	empty_label_ = new QLabel(QString::fromUtf8("Todavía no hay slots. Tocá \"+ Agregar\" y elegí una escena."));
+	empty_label_->setWordWrap(true);
+	empty_label_->setAlignment(Qt::AlignCenter);
+	rows_layout_->addWidget(empty_label_);
+	rows_layout_->addStretch();
+
+	auto *scroll = new QScrollArea;
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setWidget(content);
+	scroll_ = scroll;
+
+	status_label_ = new QLabel;
+	status_label_->setStyleSheet("color:rgb(150,150,150);");
 
 	auto *lay = new QVBoxLayout(this);
-	lay->addWidget(table_);
-	lay->addLayout(row1);
-	lay->addLayout(row2);
-
-	connect(add_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_add);
-	connect(edit_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_edit);
-	connect(rm_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_remove);
-	connect(start_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_start_selected);
-	connect(stop_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_stop_selected);
-	connect(save_btn_, &QPushButton::clicked, this, &MultiSceneRecordDock::on_save_replay);
-	connect(stats_chk_, &QCheckBox::toggled, this, &MultiSceneRecordDock::on_stats_toggled);
-	connect(table_, &QTableWidget::cellDoubleClicked, this, &MultiSceneRecordDock::on_cell_double_clicked);
-
-	stats_timer_ = new QTimer(this);
-	stats_timer_->setInterval(1000);
-	connect(stats_timer_, &QTimer::timeout, this, &MultiSceneRecordDock::refresh_stats);
+	lay->setContentsMargins(6, 6, 6, 6);
+	lay->addLayout(top);
+	lay->addWidget(scroll, 1);
+	lay->addWidget(status_label_);
 
 	// Polled instead of hooked to scene signals: those fire on arbitrary
 	// threads and would need reconnecting on every scene change.
@@ -151,31 +558,375 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	connect(selection_timer_, &QTimer::timeout, this, &MultiSceneRecordDock::follow_canvas_selection);
 	selection_timer_->start();
 
-	size_timer_ = new QTimer(this);
-	size_timer_->setInterval(1000);
-	connect(size_timer_, &QTimer::timeout, this, [this]() {
-		if (SlotManager::instance().sync_linked_sizes())
-			refresh();
+	tick_timer_ = new QTimer(this);
+	tick_timer_->setInterval(1000);
+	connect(tick_timer_, &QTimer::timeout, this, [this]() {
+		SlotManager::instance().sync_linked_sizes();
+		refresh();
 	});
-	size_timer_->start();
-
-	// Restore user preference. Default ON. blockSignals so the initial
-	// setChecked doesn't bounce through on_stats_toggled.
-	stats_enabled_ = load_pref_stats_enabled();
-	stats_chk_->blockSignals(true);
-	stats_chk_->setChecked(stats_enabled_);
-	stats_chk_->blockSignals(false);
-	apply_stats_visibility();
+	tick_timer_->start();
 
 	refresh();
 }
 
-int MultiSceneRecordDock::current_row() const
+void MultiSceneRecordDock::stop_timer()
 {
-	return table_->currentRow();
+	if (selection_timer_)
+		selection_timer_->stop();
+	if (tick_timer_)
+		tick_timer_->stop();
+}
+
+MultiSceneRecordDock::~MultiSceneRecordDock()
+{
+	stop_timer();
+}
+
+SlotRow *MultiSceneRecordDock::make_row(const std::string &id)
+{
+	auto *r = new SlotRow;
+	r->slot_id = id;
+	connect(r, &SlotRow::clicked, this, [this, id]() {
+		select_row(id);
+		select_on_canvas(id);
+	});
+	connect(r, &SlotRow::double_clicked, this, [this, id]() { on_configure(id); });
+	connect(r->rec_btn, &QToolButton::clicked, this, [this, id]() { on_record(id); });
+	connect(r->pause_btn, &QToolButton::clicked, this, [this, id]() { on_pause(id); });
+	connect(r->horizontal_btn, &QToolButton::clicked, this, [this, id]() { set_orientation(id, true); });
+	connect(r->vertical_btn, &QToolButton::clicked, this, [this, id]() { set_orientation(id, false); });
+	auto *sizes = new QMenu(r->size_btn);
+	for (const SlotSize &p : settings_.sizes) {
+		const uint32_t w = p.w, h = p.h;
+		connect(sizes->addAction(QString(w > h ? "Horizontal  " : "Vertical  ") + size_text(w, h)),
+			&QAction::triggered, this, [this, id, w, h]() { apply_size(id, w, h); });
+	}
+	sizes->addSeparator();
+	connect(sizes->addAction("Editar medidas..."), &QAction::triggered, this, &MultiSceneRecordDock::on_settings);
+	r->size_btn->setMenu(sizes);
+	connect(r->configure_action, &QAction::triggered, this, [this, id]() { on_configure(id); });
+	connect(r->replay_action, &QAction::triggered, this, [id]() {
+		if (auto s = find_slot(id))
+			s->save_replay();
+	});
+	connect(r->enable_action, &QAction::triggered, this, [this, id]() { on_toggle_enabled(id); });
+	connect(r->remove_action, &QAction::triggered, this, [this, id]() { on_remove(id); });
+	return r;
+}
+
+SlotRow *MultiSceneRecordDock::row_for(const std::string &id) const
+{
+	for (auto *r : rows_)
+		if (r->slot_id == id)
+			return r;
+	return nullptr;
+}
+
+void MultiSceneRecordDock::rebuild_rows()
+{
+	// deleteLater: this can run from inside one of a row's own signals.
+	for (auto *r : rows_) {
+		r->hide();
+		rows_layout_->removeWidget(r);
+		r->deleteLater();
+	}
+	rows_.clear();
+}
+
+void MultiSceneRecordDock::refresh()
+{
+	const auto items = SlotManager::instance().snapshot_slots().items;
+
+	bool same = items.size() == rows_.size();
+	for (size_t i = 0; same && i < items.size(); ++i)
+		same = items[i]->config().id == rows_[i]->slot_id;
+	if (!same) {
+		rebuild_rows();
+		for (size_t i = 0; i < items.size(); ++i) {
+			auto *r = make_row(items[i]->config().id);
+			rows_layout_->insertWidget((int)i, r);
+			rows_.push_back(r);
+		}
+		if (!row_for(selected_id_))
+			selected_id_.clear();
+		empty_label_->setVisible(items.empty());
+	}
+
+	int startable = 0, running_count = 0, paused_count = 0;
+	for (size_t i = 0; i < items.size(); ++i) {
+		SceneSlot &s = *items[i];
+		SlotRow *r = rows_[i];
+		const SceneSlot::Config c = s.config();
+		const SceneSlot::Config vc = video_config(c);
+		const bool running = s.is_running();
+		const SceneSlot::Stats st = s.stats();
+		running_count += running;
+		paused_count += running && st.paused;
+		startable += !running && c.enabled;
+
+		const QString scene = QString::fromStdString(c.scene_name);
+		const QString name = QString::fromStdString(c.name);
+		const QString browser = QString::fromStdString(c.size_source_name);
+		const QString tracks = tracks_text(c.audio_tracks);
+		const QString size = size_text(vc.width, vc.height);
+
+		QStringList sub;
+		if (!c.enabled)
+			sub << "Desactivado";
+		else if (running && st.paused)
+			sub << "En pausa " + time_text(st.recorded_ms);
+		else if (running)
+			sub << (c.replay_only ? "Replay activo " : "Grabando ") + time_text(st.recorded_ms);
+		if (running && st.dropped_frames > 0)
+			sub << QString("%1 cuadros perdidos").arg(st.dropped_frames);
+		sub << (browser.isEmpty() ? name : browser);
+		if (!tracks.isEmpty())
+			sub << tracks;
+		r->set_texts(scene.isEmpty() ? name : scene, sub.join(QString::fromUtf8(" \xc2\xb7 ")));
+
+		QString tip =
+			QString("Slot: %1\nEscena: %2\nNavegador: %3\nAudio: %4\nVideo: %5 a %6 fps, %7\nCarpeta: %8")
+				.arg(name, scene, browser.isEmpty() ? "sin enlazar" : browser, tracks, size)
+				.arg((double)vc.fps_num / (vc.fps_den ? vc.fps_den : 1), 0, 'g', 4)
+				.arg(QString::fromStdString(vc.video_encoder_id), QString::fromStdString(c.path));
+		if (running)
+			tip += QString("\nCuadros: %1 (%2 perdidos), %3 kbps")
+				       .arg(st.total_frames)
+				       .arg(st.dropped_frames)
+				       .arg(qRound(st.kbps));
+		if (st.encoder_fallback)
+			tip += QString::fromUtf8("\nEl encoder elegido no está disponible: se usa x264");
+		r->setToolTip(tip);
+
+		r->set_look(c.id == selected_id_, running, running && st.paused, c.enabled);
+		const bool horizontal = vc.width >= vc.height;
+		const QColor on = palette().color(QPalette::ButtonText);
+		const QColor off(110, 110, 110);
+		if (r->property("horizontal") != QVariant(horizontal)) {
+			r->setProperty("horizontal", horizontal);
+			r->horizontal_btn->setIcon(glyph(Glyph::Horizontal, horizontal ? on : off));
+			r->vertical_btn->setIcon(glyph(Glyph::Vertical, horizontal ? off : on));
+		}
+		r->size_btn->setText(size);
+		// A slot already paused keeps the button, so it can be resumed.
+		r->pause_btn->setVisible(settings_.allow_pause || (running && st.paused));
+		r->configure_action->setEnabled(!running);
+		r->replay_action->setVisible(c.replay_enabled);
+		r->replay_action->setEnabled(running && !st.paused);
+		r->enable_action->setText(c.enabled ? "Desactivar slot" : "Activar slot");
+		r->enable_action->setEnabled(!running);
+		r->remove_action->setEnabled(!running);
+	}
+
+	start_all_btn_->setText(running_count ? QString::fromUtf8("Grabar los demás (%1)").arg(startable)
+					      : QString("Grabar todo (%1)").arg(startable));
+	start_all_btn_->setEnabled(startable > 0);
+	stop_all_btn_->setText(QString("Detener todo (%1)").arg(running_count));
+	stop_all_btn_->setEnabled(running_count > 0);
+	status_label_->setText(
+		!running_count ? QString("Listo para grabar")
+		: paused_count ? QString("%1 grabando, %2 en pausa").arg(running_count - paused_count).arg(paused_count)
+			       : QString("%1 grabando").arg(running_count));
+}
+
+// -----------------------------------------------------------------------------
+// actions
+// -----------------------------------------------------------------------------
+
+void MultiSceneRecordDock::on_add()
+{
+	SceneSlot::Config c;
+	c.name = "Slot " + std::to_string(SlotManager::instance().slot_count() + 1);
+	SlotEditor dlg(this, c);
+	if (dlg.exec() == QDialog::Accepted) {
+		SlotManager::instance().add_slot(dlg.result());
+		refresh();
+	}
+}
+
+void MultiSceneRecordDock::on_settings()
+{
+	if (!edit_settings(this, settings_))
+		return;
+	settings_.save();
+	rebuild_rows(); // the size menus are built with the rows
+	refresh();
+}
+
+void MultiSceneRecordDock::on_start_all()
+{
+	// Started one by one rather than through start_selected(): that also
+	// makes slots added later start recording on their own.
+	QStringList failed;
+	for (auto &s : SlotManager::instance().snapshot_slots().items)
+		if (s->config().enabled && !s->is_running() && !s->start())
+			failed << QString::fromStdString(s->config().scene_name);
+	refresh();
+	if (!failed.isEmpty())
+		QMessageBox::warning(this, "No se pudo grabar",
+				     QString::fromUtf8("No empezaron estas escenas:\n\n%1\n\n"
+						       "Revisá en Configurar que la carpeta de salida exista.")
+					     .arg(failed.join("\n")));
+}
+
+void MultiSceneRecordDock::on_stop_all()
+{
+	std::vector<std::shared_ptr<SceneSlot>> running;
+	for (auto &s : SlotManager::instance().snapshot_slots().items)
+		if (s->is_running())
+			running.push_back(s);
+	// Recordings here start and end at different times, so a stray click
+	// must not cut all of them.
+	if (running.size() > 1 &&
+	    QMessageBox::question(this, "Detener todo",
+				  QString::fromUtf8("¿Detener las %1 grabaciones?").arg(running.size())) !=
+		    QMessageBox::Yes)
+		return;
+	for (auto &s : running)
+		s->stop();
+	refresh();
+}
+
+void MultiSceneRecordDock::on_record(const std::string &id)
+{
+	select_row(id);
+	auto s = find_slot(id);
+	if (!s)
+		return;
+	if (s->is_running()) {
+		s->stop();
+	} else if (!s->config().enabled) {
+		QMessageBox::information(this, "Slot desactivado",
+					 QString::fromUtf8("Activalo desde el menú de opciones de la fila."));
+	} else if (!s->start()) {
+		QMessageBox::warning(this, "No se pudo grabar",
+				     QString::fromUtf8("Revisá en Configurar que la escena y la carpeta de "
+						       "salida existan. El detalle está en el registro de OBS."));
+	}
+	refresh();
+}
+
+void MultiSceneRecordDock::on_pause(const std::string &id)
+{
+	select_row(id);
+	auto s = find_slot(id);
+	if (!s || !s->is_running())
+		return;
+	switch (SlotManager::instance().pause_slot(id, !s->is_paused())) {
+	case SlotManager::PauseResult::Ok:
+		break;
+	case SlotManager::PauseResult::SharedEncoder:
+		QMessageBox::information(this, "No se puede pausar",
+					 QString::fromUtf8("Este slot comparte encoder con otro que está grabando: "
+							   "se pausarían los dos. Elegí un encoder propio en "
+							   "Configurar para poder pausarlo por separado."));
+		break;
+	case SlotManager::PauseResult::Unavailable:
+		QMessageBox::information(this, "No se puede pausar",
+					 QString::fromUtf8("Este slot no tiene una grabación continua en curso."));
+		break;
+	}
+	refresh();
+}
+
+void MultiSceneRecordDock::on_configure(const std::string &id)
+{
+	select_row(id);
+	auto s = find_slot(id);
+	if (!s)
+		return;
+	if (s->is_running()) {
+		// Saving the editor restarts the slot, which would split the file.
+		QMessageBox::information(this, "Slot en uso",
+					 QString::fromUtf8("Detené la grabación para configurarlo."));
+		return;
+	}
+	SlotEditor dlg(this, s->config());
+	if (dlg.exec() == QDialog::Accepted) {
+		// The slot list can be rebuilt while the dialog is open; the manager
+		// re-resolves the id and refuses when it is gone.
+		if (!SlotManager::instance().update_slot_by_id(id, dlg.result()))
+			QMessageBox::warning(
+				this, "Los slots cambiaron",
+				QString::fromUtf8("No se aplicaron los cambios porque el slot ya no existe."));
+		refresh();
+	}
+}
+
+void MultiSceneRecordDock::on_toggle_enabled(const std::string &id)
+{
+	auto s = find_slot(id);
+	if (s && !s->is_running())
+		SlotManager::instance().set_slot_enabled_by_id(id, !s->config().enabled);
+	refresh();
+}
+
+void MultiSceneRecordDock::on_remove(const std::string &id)
+{
+	auto s = find_slot(id);
+	if (!s || s->is_running())
+		return;
+	if (QMessageBox::question(this, "Eliminar slot",
+				  QString::fromUtf8("¿Eliminar \"%1\"? Los videos ya grabados no se borran.")
+					  .arg(QString::fromStdString(s->config().name))) != QMessageBox::Yes)
+		return;
+	SlotManager::instance().remove_slot_by_id(id);
+	refresh();
+}
+
+void MultiSceneRecordDock::set_orientation(const std::string &id, bool horizontal)
+{
+	auto s = find_slot(id);
+	if (!s)
+		return;
+	const SceneSlot::Config c = video_config(s->config());
+	if ((c.width >= c.height) == horizontal) {
+		select_row(id);
+		return;
+	}
+	const SlotSize &size = horizontal ? settings_.default_horizontal : settings_.default_vertical;
+	apply_size(id, size.w, size.h);
+}
+
+void MultiSceneRecordDock::apply_size(const std::string &id, uint32_t width, uint32_t height)
+{
+	select_row(id);
+	switch (SlotManager::instance().apply_size_preset(id, width, height)) {
+	case SlotManager::SizePresetResult::Recording:
+		QMessageBox::information(this, "Escena en uso",
+					 QString::fromUtf8("Detené la grabación antes de cambiar la medida."));
+		break;
+	case SlotManager::SizePresetResult::NotFound:
+		QMessageBox::warning(this, "Navegador no encontrado",
+				     QString::fromUtf8("El navegador enlazado no está en la escena de este slot. "
+						       "Elegilo de nuevo en Configurar."));
+		break;
+	case SlotManager::SizePresetResult::Ok:
+		// OBS applies the browser's new size on its next frame.
+		QTimer::singleShot(150, this, [this]() {
+			SlotManager::instance().sync_linked_sizes();
+			refresh();
+		});
+		break;
+	}
+}
+
+// -----------------------------------------------------------------------------
+// selection
+// -----------------------------------------------------------------------------
+
+void MultiSceneRecordDock::select_row(const std::string &id)
+{
+	if (id == selected_id_)
+		return;
+	selected_id_ = id;
+	refresh();
+	if (auto *r = row_for(id))
+		static_cast<QScrollArea *>(scroll_)->ensureWidgetVisible(r, 0, 0);
 }
 
 namespace {
+
 struct CanvasSelection {
 	int count = 0;
 	std::string uuid;
@@ -199,16 +950,61 @@ bool collect_selected(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	sel->scene_name = obs_scene_from_source(src) && name ? name : "";
 	return true;
 }
+
+constexpr int kNoMatch = 3;
+
+// How well a source stands for a slot, best first: the slot's linked browser,
+// the slot's scene itself (nested), a browser inside the slot's scene.
+int match_rank(const SceneSlot::Config &c, const std::vector<size_link::BrowserItem> &browsers, const std::string &uuid,
+	       const std::string &scene_name)
+{
+	if (!c.size_source_uuid.empty() && c.size_source_uuid == uuid)
+		return 0;
+	if (!scene_name.empty())
+		return c.scene_name == scene_name ? 1 : kNoMatch;
+	for (const auto &b : browsers)
+		if (b.uuid == uuid)
+			return 2;
+	return kNoMatch;
+}
+
+struct CanvasTarget {
+	SceneSlot::Config cfg;
+	std::vector<size_link::BrowserItem> browsers;
+	std::vector<obs_sceneitem_t *> items; // referenced
+	size_t best = 0;
+	int best_rank = kNoMatch;
+	std::string best_uuid;
+};
+
+bool collect_targets(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *t = static_cast<CanvasTarget *>(param);
+	if (obs_sceneitem_is_group(item))
+		obs_sceneitem_group_enum_items(item, collect_targets, param);
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	const char *uuid = src ? obs_source_get_uuid(src) : nullptr;
+	const char *name = src ? obs_source_get_name(src) : nullptr;
+	if (!uuid || !name)
+		return true;
+	const int rank = match_rank(t->cfg, t->browsers, uuid, obs_scene_from_source(src) ? name : "");
+	if (rank < t->best_rank) {
+		t->best_rank = rank;
+		t->best = t->items.size();
+		t->best_uuid = uuid;
+	}
+	obs_sceneitem_addref(item);
+	t->items.push_back(item);
+	return true;
+}
+
 } // namespace
 
 void MultiSceneRecordDock::follow_canvas_selection()
 {
 	if (!isVisible())
 		return;
-	// Studio mode edits the preview scene; otherwise it is the live one.
-	obs_source_t *scene = obs_frontend_get_current_preview_scene();
-	if (!scene)
-		scene = obs_frontend_get_current_scene();
+	obs_source_t *scene = edited_scene();
 	if (!scene)
 		return;
 	CanvasSelection sel;
@@ -224,595 +1020,41 @@ void MultiSceneRecordDock::follow_canvas_selection()
 	if (uuid.empty())
 		return;
 
-	// Best match first: slot linked to this browser, slot recording the
-	// selected (nested) scene, slot whose scene contains this browser.
-	const auto items = SlotManager::instance().snapshot_slots().items;
-	int best = -1, best_rank = 3;
-	for (int i = 0; i < (int)items.size() && i < table_->rowCount(); ++i) {
-		const auto &c = items[(size_t)i]->config();
-		int rank = 3;
-		if (c.size_source_uuid == uuid) {
-			rank = 0;
-		} else if (!sel.scene_name.empty()) {
-			if (c.scene_name == sel.scene_name)
-				rank = 1;
-		} else {
-			for (const auto &b : size_link::list_browsers(c.scene_name))
-				if (b.uuid == uuid)
-					rank = 2;
-		}
+	std::string best;
+	int best_rank = kNoMatch;
+	for (auto &s : SlotManager::instance().snapshot_slots().items) {
+		const SceneSlot::Config c = s->config();
+		const int rank = match_rank(c, size_link::list_browsers(c.scene_name), uuid, sel.scene_name);
 		// On a tie keep the row the user is already on.
-		if (rank < best_rank || (rank < 3 && rank == best_rank && i == current_row())) {
-			best = i;
+		if (rank < best_rank || (rank < kNoMatch && rank == best_rank && c.id == selected_id_)) {
+			best = c.id;
 			best_rank = rank;
 		}
 	}
-	if (best >= 0 && best != current_row()) {
-		table_->selectRow(best);
-		table_->scrollToItem(table_->item(best, COL_NAME));
-	}
+	if (!best.empty())
+		select_row(best);
 }
 
-int MultiSceneRecordDock::target_row() const
+void MultiSceneRecordDock::select_on_canvas(const std::string &id)
 {
-	const int row = current_row();
-	return row < 0 && table_->rowCount() == 1 ? 0 : row;
-}
-
-void MultiSceneRecordDock::toggle_orientation()
-{
-	const auto items = SlotManager::instance().snapshot_slots().items;
-	const int row = target_row();
-	if (row < 0 || row >= (int)items.size()) {
-		QMessageBox::information(this, "Horizontal / Vertical", "Select a slot first.");
+	auto s = find_slot(id);
+	obs_source_t *scene = s ? edited_scene() : nullptr;
+	if (!scene)
 		return;
+	CanvasTarget t;
+	t.cfg = s->config();
+	t.browsers = size_link::list_browsers(t.cfg.scene_name);
+	if (obs_scene_t *sc = obs_scene_from_source(scene))
+		obs_scene_enum_items(sc, collect_targets, &t);
+	// Selected after the enumeration, so no scene lock is held while OBS
+	// reacts to the change. The preview selection is left alone when this
+	// scene does not contain the slot's browser.
+	if (t.best_rank < kNoMatch) {
+		last_canvas_uuid_ = t.best_uuid;
+		for (size_t i = 0; i < t.items.size(); ++i)
+			obs_sceneitem_select(t.items[i], i == t.best);
 	}
-	SceneSlot::Config c = items[(size_t)row]->config();
-	// A slot that borrows an encoder shows its owner's size.
-	SceneSlot::Config owner;
-	if (!c.shared_encoder_slot_id.empty() &&
-	    SlotManager::instance().config_by_slot_id(c.shared_encoder_slot_id, owner))
-		c = owner;
-	if (c.width >= c.height)
-		apply_size(c.portrait_width, c.portrait_height);
-	else
-		apply_size(1920, 1080);
-}
-
-void MultiSceneRecordDock::apply_size(uint32_t width, uint32_t height)
-{
-	auto &mgr = SlotManager::instance();
-	const auto items = mgr.snapshot_slots().items;
-	const int row = target_row();
-	if (row < 0 || row >= (int)items.size()) {
-		QMessageBox::information(this, "Horizontal / Vertical", "Select a slot first.");
-		return;
-	}
-	switch (mgr.apply_size_preset(items[(size_t)row]->config().id, width, height)) {
-	case SlotManager::SizePresetResult::Recording:
-		QMessageBox::information(this, "Horizontal / Vertical",
-					 "This scene is being recorded. Stop the slot before changing its size.");
-		break;
-	case SlotManager::SizePresetResult::NotFound:
-		QMessageBox::warning(this, "Horizontal / Vertical",
-				     "The linked browser source was not found in the slot's scene.");
-		break;
-	case SlotManager::SizePresetResult::Ok:
-		// OBS applies the browser's new size on its next frame.
-		QTimer::singleShot(150, this, [this]() {
-			SlotManager::instance().sync_linked_sizes();
-			refresh();
-		});
-		break;
-	}
-}
-
-void MultiSceneRecordDock::stop_timer()
-{
-	if (stats_timer_)
-		stats_timer_->stop();
-	if (selection_timer_)
-		selection_timer_->stop();
-	if (size_timer_)
-		size_timer_->stop();
-}
-
-MultiSceneRecordDock::~MultiSceneRecordDock()
-{
-	// Stop the polling timer explicitly so it cannot fire after our members
-	// are in a partially-destroyed state. Qt will then delete the timer object
-	// itself (it is a child widget), so we do not delete it here.
-	stop_timer();
-}
-
-void MultiSceneRecordDock::refresh()
-{
-	auto &mgr = SlotManager::instance();
-	auto snap = mgr.snapshot_slots();
-	last_generation_ = snap.generation;
-	const int n = (int)snap.items.size();
-
-	table_->setRowCount(n);
-
-	// O-001: full rebuild — reset the render cache; it is refilled row by
-	// row below as the base rendering is applied.
-	row_cache_.assign((size_t)n, RowRenderCache{});
-
-	auto set_text = [this](int row, int col, const QString &text) {
-		if (auto *it = table_->item(row, col)) {
-			it->setText(text);
-		} else {
-			table_->setItem(row, col, mk_item(text));
-		}
-	};
-
-	for (int i = 0; i < n; ++i) {
-		SceneSlot *s = snap.items[i].get();
-		if (!s)
-			continue;
-		const auto &c = s->config();
-
-		const bool running = s->is_running();
-		const bool enabled = c.enabled;
-
-		// Feature 019 (research D6): leftmost enable/disable checkbox.
-		// Same cell-widget reuse discipline as the COL_STATE button below.
-		// Programmatic sync happens with signals blocked so rebuilds never
-		// re-enter the toggle handler — every user toggle ends in
-		// refresh(), which re-reads config().enabled and repaints the true
-		// state (rapid-toggle convergence).
-		{
-			auto *wrap = table_->cellWidget(i, COL_ENABLED);
-			QCheckBox *cb = wrap ? wrap->findChild<QCheckBox *>() : nullptr;
-			if (!cb) {
-				wrap = new QWidget;
-				auto *cbl = new QHBoxLayout(wrap);
-				cbl->setContentsMargins(0, 0, 0, 0);
-				cbl->setAlignment(Qt::AlignCenter);
-				cb = new QCheckBox(wrap);
-				cbl->addWidget(cb);
-				connect(cb, &QCheckBox::toggled, this,
-					[this, i](bool on) { on_enabled_toggled(i, on); });
-				table_->setCellWidget(i, COL_ENABLED, wrap);
-			}
-			cb->blockSignals(true);
-			cb->setChecked(enabled);
-			cb->blockSignals(false);
-		}
-
-		// ITEM C: COL_STATE is a clickable per-row start/stop toggle. Reuse
-		// the existing cell widget when present (F2): only allocate a new
-		// QPushButton when the row was just added. The lambda captures `i`
-		// by value and remains valid across refreshes because setRowCount()
-		// truncates extra rows rather than shifting — rows above a deletion
-		// never move, rows below are dropped, so a row's index never changes
-		// for the lifetime of its button.
-		{
-			// Feature 019 (FR-012): a disabled row's button shows "off" in
-			// the stopped style but STAYS clickable — a click routes to
-			// start(), whose gate ignores it with the FR-004 log line.
-			auto *sb = qobject_cast<QPushButton *>(table_->cellWidget(i, COL_STATE));
-			if (sb) {
-				sb->setText(state_btn_text(running && enabled, c.replay_only));
-				sb->setStyleSheet(state_btn_style(running && enabled));
-			} else {
-				sb = new QPushButton(state_btn_text(running && enabled, c.replay_only));
-				sb->setFlat(true);
-				sb->setCursor(Qt::PointingHandCursor);
-				sb->setStyleSheet(state_btn_style(running && enabled));
-				connect(sb, &QPushButton::clicked, this, [this, i]() { on_state_clicked(i); });
-				table_->setCellWidget(i, COL_STATE, sb);
-			}
-		}
-		set_text(i, COL_NAME, QString::fromStdString(c.name));
-		set_text(i, COL_SCENE, QString::fromStdString(c.scene_name));
-		// Feature 019 (FR-012): disabled rows dim name/scene; re-enabled
-		// rows must reset to the default palette because items are reused
-		// across refreshes.
-		for (int col : {COL_NAME, COL_SCENE}) {
-			if (auto *it = table_->item(i, col)) {
-				if (enabled)
-					it->setData(Qt::ForegroundRole, QVariant());
-				else
-					it->setForeground(QBrush(QColor(140, 140, 140)));
-			}
-		}
-		set_text(i, COL_RES, QString("%1x%2 @ %3").arg(c.width).arg(c.height).arg(c.fps_num));
-		QString enc_display;
-		if (!c.shared_encoder_slot_id.empty()) {
-			std::string primary_name = mgr.slot_name_by_id(c.shared_encoder_slot_id);
-			enc_display = primary_name.empty() ? QString::fromUtf8("\xe2\x86\x92 [deleted]")
-							   : QString::fromUtf8("\xe2\x86\x92 ") +
-								     QString::fromStdString(primary_name);
-		} else {
-			enc_display = QString::fromStdString(c.video_encoder_id);
-		}
-		set_text(i, COL_ENC, enc_display);
-		// O-001: apply the base (non-fallback) foreground here so a
-		// no-transition tick can skip styling entirely; record what this
-		// row now shows.
-		if (auto *enc = table_->item(i, COL_ENC))
-			enc->setForeground(QBrush(QColor(140, 140, 140)));
-		{
-			RowRenderCache &rc = row_cache_[(size_t)i];
-			rc.running = running;
-			rc.replay_only = c.replay_only;
-			rc.enabled = enabled;
-			rc.enc_display = enc_display;
-			rc.fallback = false;
-			rc.dropped_warn = false;
-		}
-		set_text(i, COL_FRAMES, "--");
-		set_text(i, COL_DROPPED, "--");
-		// O-001: base (non-warning) dropped-frames foreground, matching
-		// rc.dropped_warn = false above.
-		if (auto *dr = table_->item(i, COL_DROPPED))
-			dr->setForeground(QBrush(QColor(140, 140, 140)));
-		set_text(i, COL_KBPS, "--");
-		set_text(i, COL_REPLAY, c.replay_enabled ? QString("%1s").arg(c.replay_seconds) : QString("--"));
-	}
-
-	// F1: gate the 1 Hz stats QTimer on real activity. refresh() runs after
-	// every state transition (add/remove/edit/start/stop, hotkey toggle,
-	// external stop via slot.cpp's queued invokeMethod), so the timer stays
-	// in sync without per-event bookkeeping. When stats are disabled or no
-	// slot is running, the timer is paused so stopped slots cost nothing.
-	if (stats_enabled_ && mgr.any_running()) {
-		if (!stats_timer_->isActive())
-			stats_timer_->start();
-	} else {
-		if (stats_timer_->isActive())
-			stats_timer_->stop();
-	}
-
-	refresh_stats();
-}
-
-void MultiSceneRecordDock::refresh_stats()
-{
-	if (!stats_enabled_)
-		return;
-	auto &mgr = SlotManager::instance();
-
-	auto snap = mgr.snapshot_slots();
-	if (snap.generation != last_generation_) {
-		refresh();
-		return;
-	}
-
-	const int n = (int)snap.items.size();
-	if (table_->rowCount() != n) {
-		refresh();
-		return;
-	}
-
-	for (int i = 0; i < n; ++i) {
-		SceneSlot *s = snap.items[i].get();
-		if (!s)
-			continue;
-		const auto &c = s->config();
-		SceneSlot::Stats st = s->stats();
-
-		// O-001: the 1 Hz tick only STYLES and resolves owner names on
-		// transitions. Cheap inputs (is_running, encoder_fallback,
-		// dropped>0) are compared against the per-row cache; when nothing
-		// changed, no setStyleSheet/setForeground/slot_name_by_id runs.
-		// Renames and list changes funnel through refresh(), which rebuilds
-		// the cache, so those repaint correctly on their transition tick.
-		if ((size_t)i >= row_cache_.size()) {
-			refresh();
-			return;
-		}
-		RowRenderCache &rc = row_cache_[(size_t)i];
-
-		// Feature 019 (O-001): disabled rows can't run — skip the 1 Hz
-		// styling work entirely; refresh()'s base "--" rendering stands.
-		if (!rc.enabled)
-			continue;
-
-		const bool running = s->is_running();
-
-		// ITEM C: COL_STATE is now a cell widget, not a QTableWidgetItem.
-		// Mutate the existing button in place (no rebuild) so the polled
-		// stats tick keeps the toggle's label/color in sync with true state.
-		if (running != rc.running || c.replay_only != rc.replay_only) {
-			if (auto *sb = qobject_cast<QPushButton *>(table_->cellWidget(i, COL_STATE))) {
-				sb->setText(state_btn_text(running, c.replay_only));
-				sb->setStyleSheet(state_btn_style(running));
-				rc.running = running;
-				rc.replay_only = c.replay_only;
-			}
-		}
-
-		if (st.encoder_fallback != rc.fallback) {
-			if (auto *enc = table_->item(i, COL_ENC)) {
-				QString base;
-				if (!c.shared_encoder_slot_id.empty()) {
-					std::string pn = mgr.slot_name_by_id(c.shared_encoder_slot_id);
-					base = pn.empty() ? QString::fromUtf8("\xe2\x86\x92 [deleted]")
-							  : QString::fromUtf8("\xe2\x86\x92 ") +
-								    QString::fromStdString(pn);
-				} else {
-					base = QString::fromStdString(c.video_encoder_id);
-				}
-				if (st.encoder_fallback) {
-					enc->setText(base + " [CBR fallback]");
-					enc->setForeground(QBrush(QColor(220, 140, 60)));
-				} else {
-					enc->setText(base);
-					enc->setForeground(QBrush(QColor(140, 140, 140)));
-				}
-				rc.enc_display = base;
-				rc.fallback = st.encoder_fallback;
-			}
-		}
-		if (auto *it = table_->item(i, COL_FRAMES))
-			it->setText(running ? QString::number(st.total_frames) : "--");
-		if (auto *it = table_->item(i, COL_DROPPED)) {
-			it->setText(running ? QString::number(st.dropped_frames) : "--");
-			const bool dropped_warn = st.dropped_frames > 0;
-			if (dropped_warn != rc.dropped_warn) {
-				it->setForeground(QBrush(dropped_warn ? QColor(220, 140, 60) : QColor(140, 140, 140)));
-				rc.dropped_warn = dropped_warn;
-			}
-		}
-		if (auto *it = table_->item(i, COL_KBPS))
-			it->setText(s->is_running() ? fmt_bytes_rate(st.kbps) : "--");
-
-		if (auto *it = table_->item(i, COL_REPLAY)) {
-			if (!c.replay_enabled)
-				it->setText("--");
-			else if (st.replay_active)
-				it->setText(QString("armed %1s").arg(c.replay_seconds));
-			else
-				it->setText(QString("off %1s").arg(c.replay_seconds));
-		}
-	}
-}
-
-void MultiSceneRecordDock::on_add()
-{
-	SceneSlot::Config c;
-	c.name = "Slot " + std::to_string(SlotManager::instance().slot_count() + 1);
-	SlotEditor dlg(this, c);
-	if (dlg.exec() == QDialog::Accepted) {
-		SlotManager::instance().add_slot(dlg.result());
-		refresh();
-	}
-}
-
-void MultiSceneRecordDock::on_edit()
-{
-	int row = current_row();
-	if (row < 0)
-		return;
-	auto *s = SlotManager::instance().slot_at((size_t)row);
-	if (!s)
-		return;
-	// F-005: capture the slot's stable identity BEFORE the modal. The slot
-	// list can be rebuilt while the dialog is open (scene-collection switch,
-	// second control path), so the row index must not be trusted afterwards:
-	// the manager re-resolves the id atomically and refuses when it's gone.
-	const std::string slot_id = s->config().id;
-	SlotEditor dlg(this, s->config());
-	if (dlg.exec() == QDialog::Accepted) {
-		if (!SlotManager::instance().update_slot_by_id(slot_id, dlg.result())) {
-			QMessageBox::warning(this, tr("Slots changed"),
-					     tr("Slots changed while the dialog was open — no changes applied."));
-		}
-		refresh();
-	}
-}
-
-void MultiSceneRecordDock::on_remove()
-{
-	int row = current_row();
-	if (row < 0)
-		return;
-	auto *s = SlotManager::instance().slot_at((size_t)row);
-	if (!s)
-		return;
-	// F-005: same identity capture as on_edit — the confirmation box is
-	// modal, and the row under it can move or vanish before the user clicks.
-	const std::string slot_id = s->config().id;
-	if (QMessageBox::question(this, "Remove", "Remove this slot?") != QMessageBox::Yes)
-		return;
-	if (!SlotManager::instance().remove_slot_by_id(slot_id)) {
-		QMessageBox::warning(this, tr("Slots changed"),
-				     tr("Slots changed while the dialog was open — no changes applied."));
-	}
-	refresh();
-}
-
-void MultiSceneRecordDock::on_start_selected()
-{
-	// Validate that every ENABLED slot has an output directory configured
-	// before attempting to start. A slot with an empty path will silently
-	// fail to record but (prior to the slot.cpp fix) appear as running in
-	// the UI. Disabled slots are excluded (research D7): they aren't being
-	// started, so a missing path there must not block the selected subset.
-	auto &mgr = SlotManager::instance();
-	auto snap = mgr.snapshot_slots();
-	size_t enabled_count = 0;
-	QStringList no_path;
-	for (const auto &sp : snap.items) {
-		if (!sp)
-			continue;
-		const auto &c = sp->config();
-		if (!c.enabled)
-			continue;
-		++enabled_count;
-		if (c.path.empty())
-			no_path << QString::fromStdString(c.name);
-	}
-
-	// FR-011 (research D7): slots exist but none is enabled — tell the
-	// user why nothing will start; no state changes. The hotkey path logs
-	// instead (a dialog must never pop from a hotkey).
-	if (!snap.items.empty() && enabled_count == 0) {
-		QMessageBox::information(this, tr("No slots enabled"),
-					 tr("No slots are enabled — check at least one slot to use Start selected."));
-		return;
-	}
-
-	if (!no_path.isEmpty()) {
-		QMessageBox::critical(this, tr("Missing output directory"),
-				      tr("The following slots have no output directory configured "
-					 "and cannot be started:\n\n%1\n\n"
-					 "Edit each slot and set an output directory before starting.")
-					      .arg(no_path.join(QStringLiteral("\n"))));
-		return;
-	}
-
-	mgr.start_selected();
-	refresh();
-}
-void MultiSceneRecordDock::on_stop_selected()
-{
-	SlotManager::instance().stop_selected();
-	refresh();
-}
-
-void MultiSceneRecordDock::on_save_replay()
-{
-	int row = current_row();
-	if (row < 0)
-		return;
-	auto *s = SlotManager::instance().slot_at((size_t)row);
-	if (s)
-		s->save_replay();
-}
-
-void MultiSceneRecordDock::on_cell_double_clicked(int /*row*/, int /*col*/)
-{
-	on_edit();
-}
-
-void MultiSceneRecordDock::on_state_clicked(int row)
-{
-	auto &mgr = SlotManager::instance();
-	SceneSlot *s = mgr.slot_at((size_t)row);
-	if (!s)
-		return;
-
-	// A cell-widget click does not move the table selection by itself; make
-	// this row current so Edit / Remove / Save replay (current_row()) still
-	// have a usable target. COL_NAME is a plain item cell (not the button),
-	// and with SelectRows this selects the whole row.
-	table_->setCurrentCell(row, COL_NAME);
-
-	// Mirror on_record_hotkey's discipline: slot_at() already took and
-	// released SlotManager::mtx_, so call start()/stop() with NO manager lock
-	// held. Synchronous, exactly like Start all / Stop all; no cascade.
-	if (s->is_running())
-		s->stop();
-	else
-		s->start();
-
-	// Reflect the slot's ACTUAL post-toggle state: start() returns false and
-	// resets running_ on an empty/missing output path, so a failed start
-	// leaves the row showing "off" rather than a fake running state. Reuse
-	// the existing refresh() path (same as Start all / Stop all).
-	refresh();
-}
-
-void MultiSceneRecordDock::on_enabled_toggled(int row, bool checked)
-{
-	auto &mgr = SlotManager::instance();
-	SceneSlot *s = mgr.slot_at((size_t)row);
-	if (!s) {
-		refresh();
-		return;
-	}
-	// F-005: capture the stable id BEFORE any modal — the slot list can be
-	// rebuilt while the confirmation is open, so neither the row index nor
-	// the raw pointer may be trusted afterwards.
-	const std::string slot_id = s->config().id;
-
-	if (checked) {
-		mgr.set_slot_enabled_by_id(slot_id, true);
-		refresh();
-		return;
-	}
-
-	// FR-014: unchecking a recording slot stops it first — with the user's
-	// confirmation. Unchecking an idle slot never prompts.
-	if (s->is_running()) {
-		if (QMessageBox::question(this, tr("Disable slot"),
-					  tr("Are you sure you want to disable and stop this slot?")) !=
-		    QMessageBox::Yes) {
-			// Cancelled: re-sync the checkbox to the slot's actual state.
-			refresh();
-			return;
-		}
-	}
-
-	// Re-resolve by id after the (possible) modal; the shared_ptr keeps the
-	// slot alive across the stop. stop() is idempotent — a slot that
-	// stopped on its own while the prompt was open is a clean no-op.
-	auto snap = mgr.snapshot_slots();
-	for (const auto &sp : snap.items) {
-		if (sp && sp->config().id == slot_id) {
-			sp->stop();
-			break;
-		}
-	}
-	mgr.set_slot_enabled_by_id(slot_id, false); // refuses if the id vanished
-	refresh();
-}
-
-void MultiSceneRecordDock::on_stats_toggled(bool on)
-{
-	stats_enabled_ = on;
-	save_pref_stats_enabled(on);
-	apply_stats_visibility();
-
-	if (on) {
-		// Reset bitrate samplers so the first reading is fresh, not a stale delta.
-		auto &mgr = SlotManager::instance();
-		for (size_t i = 0; i < mgr.slot_count(); ++i) {
-			if (auto *s = mgr.slot_at(i))
-				s->reset_stats_sampler();
-		}
-		if (mgr.any_running())
-			stats_timer_->start();
-		// First tick immediately so the user sees fresh values without a 1s wait.
-		// (We still need the second tick before bitrate is non-zero since it's
-		// a delta; this just populates frames/dropped without delay.)
-		refresh_stats();
-	} else {
-		stats_timer_->stop();
-		// Clear stat cell text so it's clear that values are no longer live.
-		const int rows = table_->rowCount();
-		for (int i = 0; i < rows; ++i) {
-			for (int c : {COL_FRAMES, COL_DROPPED, COL_KBPS}) {
-				if (auto *it = table_->item(i, c)) {
-					it->setText("--");
-					it->setForeground(QBrush(QColor(140, 140, 140)));
-				}
-			}
-		}
-	}
-}
-
-void MultiSceneRecordDock::apply_stats_visibility()
-{
-	const bool show = stats_enabled_;
-	table_->setColumnHidden(COL_FRAMES, !show);
-	table_->setColumnHidden(COL_DROPPED, !show);
-	table_->setColumnHidden(COL_KBPS, !show);
-	// State + Replay columns stay visible — they're driven by refresh() on
-	// discrete events (start/stop/add/remove) and don't require polling.
-}
-
-void MultiSceneRecordDock::save_pref_stats_enabled(bool on)
-{
-	QSettings s("OBS Studio", "multi-scene-record");
-	s.setValue("dock/stats_enabled", on);
-}
-
-bool MultiSceneRecordDock::load_pref_stats_enabled() const
-{
-	QSettings s("OBS Studio", "multi-scene-record");
-	return s.value("dock/stats_enabled", true).toBool();
+	for (auto *item : t.items)
+		obs_sceneitem_release(item);
+	obs_source_release(scene);
 }

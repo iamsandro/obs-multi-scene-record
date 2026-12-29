@@ -1,17 +1,75 @@
 #pragma once
 
+#include <QFrame>
 #include <QWidget>
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-class QTableWidget;
+class QAction;
+class QLabel;
 class QPushButton;
-class QCheckBox;
 class QTimer;
 class QToolButton;
+class QVBoxLayout;
+
+struct SlotSize {
+	uint32_t w = 0, h = 0;
+	bool horizontal() const { return w >= h; }
+	bool operator==(const SlotSize &o) const { return w == o.w && h == o.h; }
+};
+
+// Dock-wide preferences, shared by every slot and scene collection.
+struct DockSettings {
+	bool allow_pause = false;
+	std::vector<SlotSize> sizes;
+	SlotSize default_horizontal;
+	SlotSize default_vertical;
+
+	static DockSettings load(); // always returns at least one size per orientation
+	void save() const;
+};
+
+// One slot in the dock: scene name, state and its own controls.
+class SlotRow : public QFrame {
+	Q_OBJECT
+public:
+	explicit SlotRow(QWidget *parent = nullptr);
+
+	std::string slot_id;
+
+	QToolButton *rec_btn = nullptr;
+	QToolButton *pause_btn = nullptr;
+	QLabel *title = nullptr;
+	QLabel *subtitle = nullptr;
+	QToolButton *horizontal_btn = nullptr;
+	QToolButton *vertical_btn = nullptr;
+	QToolButton *size_btn = nullptr;
+	QToolButton *more_btn = nullptr;
+	QAction *configure_action = nullptr;
+	QAction *replay_action = nullptr;
+	QAction *enable_action = nullptr;
+	QAction *remove_action = nullptr;
+
+	void set_texts(const QString &title_text, const QString &subtitle_text);
+	void set_look(bool selected, bool recording, bool paused, bool enabled);
+
+signals:
+	void clicked();
+	void double_clicked();
+
+protected:
+	void mousePressEvent(QMouseEvent *e) override;
+	void mouseDoubleClickEvent(QMouseEvent *e) override;
+	void resizeEvent(QResizeEvent *e) override;
+
+private:
+	void elide();
+	QString title_text_;
+	QString subtitle_text_;
+	int look_ = -1;
+};
 
 class MultiSceneRecordDock : public QWidget {
 	Q_OBJECT
@@ -19,86 +77,51 @@ public:
 	explicit MultiSceneRecordDock(QWidget *parent = nullptr);
 	~MultiSceneRecordDock();
 
-	// Stops the stats polling timer. Called on module unload before the
-	// widget is removed so the timer can't fire into unloaded plugin code.
 	void stop_timer();
 
 public slots:
-	void refresh();       // rebuild rows (slot list changed)
-	void refresh_stats(); // update stats columns only
-
-private slots:
-	void on_add();
-	void on_edit();
-	void on_remove();
-	void on_start_selected();
-	void on_stop_selected();
-	void on_save_replay();
-	void on_cell_double_clicked(int row, int col);
-	void on_stats_toggled(bool on);
+	// Syncs the rows with the slot list and each slot's true state. Rows are
+	// only recreated when slots were added, removed or replaced.
+	void refresh();
 
 private:
-	// ITEM C: COL_STATE is a per-row clickable toggle (cell widget). Clicking
-	// row `row`'s control starts it if stopped / stops it if running, then
-	// refreshes so the row shows the slot's true state.
-	void on_state_clicked(int row);
+	void rebuild_rows();
+	SlotRow *make_row(const std::string &id);
+	SlotRow *row_for(const std::string &id) const;
 
-	// Feature 019: COL_ENABLED checkbox toggle for row `row`. Unchecking a
-	// recording slot prompts, then stops cleanly before disabling (FR-014);
-	// every exit path ends in refresh() so the checkbox always re-syncs to
-	// the slot's true state (rapid-toggle convergence).
-	void on_enabled_toggled(int row, bool checked);
+	void on_add();
+	void on_settings();
+	void on_start_all();
+	void on_stop_all();
+	void on_record(const std::string &id);
+	void on_pause(const std::string &id);
+	void on_configure(const std::string &id);
+	void on_toggle_enabled(const std::string &id);
+	void on_remove(const std::string &id);
+	void set_orientation(const std::string &id, bool horizontal);
+	void apply_size(const std::string &id, uint32_t width, uint32_t height);
 
-	// Selects the row of the slot that records the source selected in the
-	// OBS preview. Acts only when that selection changes, so rows picked by
-	// hand in the dock are not overridden.
+	// Selecting a browser in the preview selects its slot, and the reverse.
+	// The first acts only when the preview selection changes, so a row picked
+	// by hand is not overridden.
 	void follow_canvas_selection();
+	void select_on_canvas(const std::string &id);
+	void select_row(const std::string &id);
 
-	// Orientation button. toggle flips horizontal <-> the slot's last
-	// vertical preset; the menu applies an explicit size.
-	void toggle_orientation();
-	void apply_size(uint32_t width, uint32_t height);
-	int target_row() const; // selected row, or the only slot; -1 if none
-
-	int current_row() const;
-	void apply_stats_visibility();
-	void save_pref_stats_enabled(bool on);
-	bool load_pref_stats_enabled() const;
-
-	QTableWidget *table_ = nullptr;
+	QPushButton *start_all_btn_ = nullptr;
+	QPushButton *stop_all_btn_ = nullptr;
 	QPushButton *add_btn_ = nullptr;
-	QPushButton *edit_btn_ = nullptr;
-	QPushButton *rm_btn_ = nullptr;
-	QPushButton *start_btn_ = nullptr;
-	QPushButton *stop_btn_ = nullptr;
-	QPushButton *save_btn_ = nullptr;
-	QToolButton *orient_btn_ = nullptr;
-	QCheckBox *stats_chk_ = nullptr;
-	QTimer *stats_timer_ = nullptr;
-	QTimer *selection_timer_ = nullptr;
+	QToolButton *settings_btn_ = nullptr;
+	QVBoxLayout *rows_layout_ = nullptr;
+	QLabel *empty_label_ = nullptr;
+	QLabel *status_label_ = nullptr;
+	QWidget *scroll_ = nullptr;
+
+	QTimer *tick_timer_ = nullptr;      // elapsed time, linked browser sizes
+	QTimer *selection_timer_ = nullptr; // preview selection
+
+	DockSettings settings_;
+	std::vector<SlotRow *> rows_;
+	std::string selected_id_;
 	std::string last_canvas_uuid_;
-	QTimer *size_timer_ = nullptr; // follows linked browser sources
-
-	bool stats_enabled_ = true;
-
-	// Last SlotManager generation observed by refresh_stats(); a mismatch
-	// means slots_ was rebuilt and cached SceneSlot* are stale.
-	size_t last_generation_ = 0;
-
-	// O-001: last-rendered state per row so the 1 Hz stats tick only styles
-	// and resolves owner names on actual transitions. refresh() rebuilds the
-	// cache (and applies the base rendering), so renames, fallback flips and
-	// list changes — which all funnel through refresh() — repaint correctly;
-	// steady-state ticks match the cache and touch nothing.
-	struct RowRenderCache {
-		bool running = false;
-		bool replay_only = false;
-		// Feature 019: disabled rows can't run — the 1 Hz stats tick skips
-		// their styling work entirely (O-001 discipline).
-		bool enabled = true;
-		QString enc_display; // base encoder text (no fallback tag)
-		bool fallback = false;
-		bool dropped_warn = false; // orange dropped-frames foreground active
-	};
-	std::vector<RowRenderCache> row_cache_;
 };

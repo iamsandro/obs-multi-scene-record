@@ -893,10 +893,6 @@ bool SceneSlot::set_size_preset(uint32_t width, uint32_t height)
 	std::lock_guard<std::mutex> lk(slot_mtx_);
 	if (running_.load())
 		return false;
-	if (height > width) {
-		cfg_.portrait_width = width;
-		cfg_.portrait_height = height;
-	}
 	if (cfg_.size_source_uuid.empty() && cfg_.size_source_name.empty()) {
 		cfg_.width = width;
 		cfg_.height = height;
@@ -984,6 +980,14 @@ bool SceneSlot::start()
 	} else {
 		group_key = snapshot.id;
 		owner_cfg = snapshot;
+	}
+
+	// Joining a paused encoder would give this slot a file with no picture.
+	if (SlotManager::instance().encoder_group_paused(group_key)) {
+		blog(LOG_WARNING, "[multi-scene-rec] '%s': start ignored, its shared encoder is paused",
+		     snapshot.name.c_str());
+		running_.store(false);
+		return false;
 	}
 
 	// Validate before acquiring anything so these failures need no cleanup.
@@ -1201,6 +1205,9 @@ void SceneSlot::teardown()
 		group_key_.clear();
 		encoder_fallback_ = false;
 		start_time_ns_.store(0, std::memory_order_release);
+		paused_.store(false);
+		paused_since_ns_ = 0;
+		paused_total_ns_ = 0;
 		resolved_max_size_mb_.store(0, std::memory_order_release);
 		was_clamped_at_start_.store(false, std::memory_order_release);
 		replay_seconds_at_start_.store(0, std::memory_order_release);
@@ -1776,6 +1783,25 @@ void SceneSlot::on_save_hotkey(void *data, obs_hotkey_id /*id*/, obs_hotkey_t * 
 		sp->save_replay();
 }
 
+bool SceneSlot::set_paused(bool paused)
+{
+	std::lock_guard<std::mutex> lk(slot_mtx_);
+	if (!rec_out_ || !obs_output_can_pause(rec_out_))
+		return false;
+	if (paused_.load() == paused)
+		return true;
+	if (!obs_output_pause(rec_out_, paused))
+		return false;
+	const uint64_t now = os_gettime_ns();
+	if (paused)
+		paused_since_ns_ = now;
+	else
+		paused_total_ns_ += now - paused_since_ns_;
+	paused_.store(paused);
+	blog(LOG_INFO, "[multi-scene-rec] '%s' %s", cfg_.name.c_str(), paused ? "paused" : "resumed");
+	return true;
+}
+
 bool SceneSlot::save_replay()
 {
 	// slot_mtx_ guards replay_out_ against concurrent teardown.
@@ -1824,6 +1850,11 @@ SceneSlot::Stats SceneSlot::stats()
 		primary = obs_output_get_ref(rec_out_ ? rec_out_ : replay_out_);
 		replay = obs_output_get_ref(replay_out_);
 		fallback = encoder_fallback_;
+		const uint64_t start_ns = start_time_ns_.load(std::memory_order_acquire);
+		const uint64_t end_ns = paused_.load() ? paused_since_ns_ : os_gettime_ns();
+		out.paused = paused_.load();
+		if (start_ns && end_ns > start_ns + paused_total_ns_)
+			out.recorded_ms = (end_ns - start_ns - paused_total_ns_) / 1000000;
 	}
 	if (!primary) {
 		if (replay)

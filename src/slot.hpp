@@ -49,10 +49,6 @@ public:
 		// The UUID survives renames; the name is a fallback and UI label.
 		std::string size_source_uuid;
 		std::string size_source_name;
-		// Vertical size the dock's orientation button toggles to: the last
-		// vertical preset picked for this slot.
-		uint32_t portrait_width = 810;
-		uint32_t portrait_height = 1080;
 		uint32_t fps_num = 60;
 		uint32_t fps_den = 1;
 		std::string path;
@@ -202,6 +198,8 @@ public:
 		uint64_t total_bytes = 0;
 		double kbps = 0.0;
 		bool encoder_fallback = false;
+		bool paused = false;
+		uint64_t recorded_ms = 0; // running time, pauses excluded
 	};
 	Stats stats();
 	void reset_stats_sampler();
@@ -218,6 +216,12 @@ public:
 
 	bool save_replay();
 
+	// Pauses/resumes the continuous recording. Pausing acts on the video
+	// encoder, so callers must go through SlotManager::pause_slot, which
+	// refuses when another running slot shares it.
+	bool set_paused(bool paused);
+	bool is_paused() const { return paused_.load(); }
+
 	const Config &config() const { return cfg_; }
 	void update_config(const Config &c);
 
@@ -226,9 +230,8 @@ public:
 	// the new size is picked up once the slot stops). Returns true on change.
 	bool sync_linked_size();
 
-	// Applies a size preset: remembers it when vertical and, for slots not
-	// linked to a browser source, sets width/height directly. Returns false
-	// while running.
+	// Applies a size preset. Sets width/height directly only for slots not
+	// linked to a browser source. Returns false while running.
 	bool set_size_preset(uint32_t width, uint32_t height);
 
 	// Narrow mutator for Config::enabled (feature 019): takes slot_mtx_ and
@@ -327,6 +330,9 @@ private:
 
 	Config cfg_;
 	std::atomic<bool> running_{false};
+	std::atomic<bool> paused_{false};
+	uint64_t paused_since_ns_ = 0; // guarded by slot_mtx_
+	uint64_t paused_total_ns_ = 0; // guarded by slot_mtx_
 
 	// F-008: monotonically increasing tag for start() attempts, guarded by
 	// slot_mtx_. start() records it while snapshotting and re-checks it in

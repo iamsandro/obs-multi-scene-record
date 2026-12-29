@@ -105,6 +105,12 @@ public:
 	// Returns true if any slot changed (the dock then repaints).
 	bool sync_linked_sizes();
 
+	// Pausing works on the video encoder, so it is refused while another
+	// running slot shares it (that recording would freeze too).
+	enum class PauseResult { Ok, SharedEncoder, Unavailable };
+	PauseResult pause_slot(const std::string &id, bool paused);
+	bool encoder_group_paused(const std::string &group_key) const;
+
 	// Switches a slot to a size preset. A linked slot resizes its browser
 	// source and then follows it; an unlinked one is resized directly.
 	enum class SizePresetResult { Ok, Recording, NotFound };

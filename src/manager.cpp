@@ -195,6 +195,37 @@ bool SlotManager::sync_linked_sizes()
 	return changed;
 }
 
+static std::string group_of(const SceneSlot::Config &c)
+{
+	return c.shared_encoder_slot_id.empty() ? c.id : c.shared_encoder_slot_id;
+}
+
+SlotManager::PauseResult SlotManager::pause_slot(const std::string &id, bool paused)
+{
+	const auto items = snapshot_slots().items;
+	std::shared_ptr<SceneSlot> target;
+	for (auto &s : items)
+		if (s->config().id == id)
+			target = s;
+	if (!target || !target->is_running())
+		return PauseResult::Unavailable;
+	if (paused) {
+		const std::string group = group_of(target->config());
+		for (auto &s : items)
+			if (s != target && s->is_running() && group_of(s->config()) == group)
+				return PauseResult::SharedEncoder;
+	}
+	return target->set_paused(paused) ? PauseResult::Ok : PauseResult::Unavailable;
+}
+
+bool SlotManager::encoder_group_paused(const std::string &group_key) const
+{
+	for (auto &s : snapshot_slots().items)
+		if (s->is_paused() && group_of(s->config()) == group_key)
+			return true;
+	return false;
+}
+
 SlotManager::SizePresetResult SlotManager::apply_size_preset(const std::string &id, uint32_t width, uint32_t height)
 {
 	std::shared_ptr<SceneSlot> target;
@@ -545,8 +576,6 @@ static obs_data_t *slot_to_data(const SceneSlot::Config &c)
 	obs_data_set_int(d, "height", c.height);
 	obs_data_set_string(d, "size_source_uuid", c.size_source_uuid.c_str());
 	obs_data_set_string(d, "size_source_name", c.size_source_name.c_str());
-	obs_data_set_int(d, "portrait_width", c.portrait_width);
-	obs_data_set_int(d, "portrait_height", c.portrait_height);
 	obs_data_set_int(d, "fps_num", c.fps_num);
 	obs_data_set_int(d, "fps_den", c.fps_den);
 	obs_data_set_string(d, "path", c.path.c_str());
@@ -614,11 +643,6 @@ static SceneSlot::Config slot_from_data(obs_data_t *d, std::unordered_map<std::s
 	c.height = (uint32_t)obs_data_get_int(d, "height");
 	c.size_source_uuid = obs_data_get_string(d, "size_source_uuid");
 	c.size_source_name = obs_data_get_string(d, "size_source_name");
-	// Absent in older saves -> keep the struct defaults.
-	if (obs_data_get_int(d, "portrait_width") > 0 && obs_data_get_int(d, "portrait_height") > 0) {
-		c.portrait_width = (uint32_t)obs_data_get_int(d, "portrait_width");
-		c.portrait_height = (uint32_t)obs_data_get_int(d, "portrait_height");
-	}
 	c.fps_num = (uint32_t)obs_data_get_int(d, "fps_num");
 	c.fps_den = (uint32_t)obs_data_get_int(d, "fps_den");
 	c.path = obs_data_get_string(d, "path");
