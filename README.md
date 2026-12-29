@@ -2,7 +2,8 @@
 
 An OBS Studio plugin that lets you record and clip from multiple scenes simultaneously — independent outputs, independent replay buffers, all running in the background while you stream from just one scene.
 
-![preview](preview.png)
+![preview](multi_scene_record_dock.png)
+![preview](multi_scene_record_conf.png)
 
 ---
 ## Support:
