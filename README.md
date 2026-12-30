@@ -12,11 +12,11 @@ An OBS Studio plugin that lets you record and clip from multiple scenes simultan
 ## What this fork adds
 
 - **The dock stays where you put it.** It used to come back hidden and floating every time OBS restarted.
-- **Redesigned dock.** Each slot is a row with its own record/stop, orientation and size controls. The scene name is the title, with the linked browser and audio track underneath, and the elapsed time while recording.
-- **Slot size linked to a browser source.** Resize the browser and the slot follows. No need to type the resolution twice.
+- **Redesigned dock.** Each slot is a row with its own record/stop, orientation and size controls. The scene name is the title, with the linked source and audio track underneath, and the elapsed time while recording.
+- **Slot size linked to a source.** Match the OBS canvas, a browser, a window, a camera or any other source with a picture. When it changes size, the slot follows.
 - **Horizontal / vertical in one click.** Resizes the linked browser and the slot together. You choose the available sizes and the default for each orientation.
 - **Pause and resume per slot.** Optional, off by default.
-- **Selection in sync with the preview.** Click a browser in OBS and its slot gets selected, and the other way around. Handy with a "master" scene that contains the browsers of all your other scenes.
+- **Selection in sync with the preview.** Click a source in OBS and its slot gets selected, and the other way around. Handy with a "master" scene that contains the sources of all your other scenes.
 
 The dock is in Spanish. The slot configuration window is still in English.
 
@@ -43,7 +43,7 @@ The dock is in Spanish. The slot configuration window is still in English.
 - Per-slot hotkeys — toggle recording and save replay independently for each slot
   - From the dock, use the round red button on the slot's row
 - Per-slot pause and resume, saved as a single file without the paused part (optional)
-- Slot size linked to a browser source, with an editable list of sizes
+- Slot size linked to the canvas or to a source, plus an editable list of sizes
 - Stats — hover a row to see frames, dropped frames and live bitrate; dropped frames also show up on the row itself
 - Full persistence — slot configs saved and restored per scene collection; dock settings are shared by all of them
 - Dockable UI panel
@@ -80,7 +80,7 @@ See [BUILD.md](BUILD.md) for full instructions.
 
 1. Open the dock via **Docks → Multi-Scene Record** and place it where you want it.
 2. Click **+ Agregar** (add) to create a slot — pick your scene, encoder, output path, audio track, etc.
-3. If the scene has a browser source, choose it in **Match size to browser**. The slot will take its size from it.
+3. In **Match size to**, choose where the slot takes its size from: the OBS canvas, or any visible source of the scene. Leave it in **(manual)** to type the size yourself.
 4. Record:
    - The **red circle** on a row starts that slot, and the **red square** stops it.
    - **Grabar todo** (record all) starts every slot. When some are already running it becomes **Grabar los demás** (record the rest).
@@ -96,10 +96,13 @@ The horizontal and vertical icons apply the default size for that orientation. T
 
 To add or remove sizes, or change the defaults, open **Ajustes** (settings, the sliders icon at the top right). The built-in sizes are 1920x1080, 810x1080, 720x960 and 540x960.
 
-- With a linked browser, both the browser source and the slot are resized. Without one, only the slot is.
+- With a linked browser, both the browser source and the slot are resized. In **(manual)**, only the slot is.
+- They don't apply to a slot linked to the canvas, a window or any other source, because the plugin can't resize those.
+- A slot records its whole scene, with every visible source in it. The linked source only sets the size, and the other sources don't move.
+- If a linked window is closed or minimized, the slot keeps its last size.
 - The size can't be changed while the scene is being recorded by a slot.
-- The slot uses the size the browser has **in its scene**. If you scaled it there, the slot gets the scaled size. Odd values are rounded down to even ones.
-- Slots record from the top left corner of the scene, so keep the browser at position 0, 0.
+- The slot uses the size the linked source has **in its scene**. If you scaled it there, the slot gets the scaled size. Odd values are rounded down to even ones.
+- Slots record from the top left corner of the scene, so keep the linked source at position 0, 0.
 
 ### Pausing
 
@@ -109,7 +112,7 @@ Pausing works on the video encoder, so **each slot needs its own encoder**. If t
 
 ### Master scene
 
-If you monitor everything from one scene, add your browsers there with **Add Existing**, not as copies. Selecting a browser in that scene then selects its slot, and clicking a row selects its browser. You can scale and arrange them freely in the master scene: the recording uses the size from each slot's own scene.
+If you monitor everything from one scene, add your sources there with **Add Existing**, not as copies. Selecting a source in that scene then selects its slot, and clicking a row selects its linked source. You can scale and arrange them freely in the master scene: the recording uses the size from each slot's own scene.
 
 ---
 

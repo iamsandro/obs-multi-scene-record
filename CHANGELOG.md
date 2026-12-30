@@ -24,8 +24,8 @@ following section headings as applicable:
 
 ### Added
 
-- **Match size to browser** in the slot editor: the slot's resolution follows a
-  browser source of its scene. Changes made while recording apply after the
+- **Match size to** in the slot editor: the slot's resolution follows the OBS
+  canvas or any source of its scene that has a picture. Changes made while recording apply after the
   slot stops.
 - Horizontal, vertical and size controls on every row. They resize the linked
   browser source and the slot together.
@@ -33,7 +33,7 @@ following section headings as applicable:
   running slot shares the same video encoder.
 - Dock settings: pause button, list of recording sizes, and the default size
   for each orientation.
-- Selecting a browser in the OBS preview selects its slot, and the reverse.
+- Selecting a source in the OBS preview selects its slot, and the reverse.
 
 ### Changed
 
