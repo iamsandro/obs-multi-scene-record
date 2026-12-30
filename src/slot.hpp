@@ -44,7 +44,8 @@ public:
 		std::string scene_name;
 		uint32_t width = 1920;
 		uint32_t height = 1080;
-		// Optional link to a browser source of the slot's scene. When set,
+		// Optional link to a source of the slot's scene, or to the OBS canvas
+		// (size_link::kCanvasUuid). When set,
 		// width/height follow the size that source occupies in the scene.
 		// The UUID survives renames; the name is a fallback and UI label.
 		std::string size_source_uuid;
@@ -225,13 +226,13 @@ public:
 	const Config &config() const { return cfg_; }
 	void update_config(const Config &c);
 
-	// Re-reads the linked browser source and updates width/height. No-op for
+	// Re-reads the linked source and updates width/height. No-op for
 	// unlinked or running slots (an encoder cannot be resized mid-recording;
 	// the new size is picked up once the slot stops). Returns true on change.
 	bool sync_linked_size();
 
 	// Applies a size preset. Sets width/height directly only for slots not
-	// linked to a browser source. Returns false while running.
+	// linked to a source. Returns false while running.
 	bool set_size_preset(uint32_t width, uint32_t height);
 
 	// Narrow mutator for Config::enabled (feature 019): takes slot_mtx_ and
@@ -437,24 +438,34 @@ std::string build_replay_format(const SceneSlot::Config &cfg);
 
 namespace size_link {
 
-struct BrowserItem {
+// Stands for the OBS base canvas in Config::size_source_uuid.
+inline constexpr const char *kCanvasUuid = "@canvas";
+
+struct SourceItem {
 	std::string uuid;
 	std::string name;
+	std::string type;     // localized, e.g. "Window Capture"
+	bool browser = false; // the only kind OBS can resize for us
+	bool visible = true;
 	uint32_t width = 0; // on-canvas size, already encoder-safe (even, clamped)
 	uint32_t height = 0;
 };
 
-// Browser sources in the scene, including those inside groups.
-std::vector<BrowserItem> list_browsers(const std::string &scene_name);
+// Current base canvas size.
+SourceItem canvas();
+
+// Sources in the scene that currently have a picture, including those inside
+// groups. A closed or minimized window has no size and is left out.
+std::vector<SourceItem> list_sources(const std::string &scene_name);
 
 // Overwrites cfg.width/height from the linked source. Returns true only when
 // the values changed; an unresolvable link keeps the last known size.
 // Takes no plugin locks.
 bool apply(SceneSlot::Config &cfg);
 
-// Resizes the linked browser source itself. False if the link is unset or
-// cannot be resolved.
-bool resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height);
+// Resizes the linked source itself, which only a browser source allows.
+enum class ResizeResult { Ok, NotFound, NotResizable };
+ResizeResult resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height);
 
 } // namespace size_link
 

@@ -666,7 +666,7 @@ void MultiSceneRecordDock::refresh()
 
 		const QString scene = QString::fromStdString(c.scene_name);
 		const QString name = QString::fromStdString(c.name);
-		const QString browser = QString::fromStdString(c.size_source_name);
+		const QString linked = QString::fromStdString(c.size_source_name);
 		const QString tracks = tracks_text(c.audio_tracks);
 		const QString size = size_text(vc.width, vc.height);
 
@@ -679,14 +679,15 @@ void MultiSceneRecordDock::refresh()
 			sub << (c.replay_only ? "Replay activo " : "Grabando ") + time_text(st.recorded_ms);
 		if (running && st.dropped_frames > 0)
 			sub << QString("%1 cuadros perdidos").arg(st.dropped_frames);
-		sub << (browser.isEmpty() ? name : browser);
+		sub << (linked.isEmpty() ? name : linked);
 		if (!tracks.isEmpty())
 			sub << tracks;
 		r->set_texts(scene.isEmpty() ? name : scene, sub.join(QString::fromUtf8(" \xc2\xb7 ")));
 
 		QString tip =
-			QString("Slot: %1\nEscena: %2\nNavegador: %3\nAudio: %4\nVideo: %5 a %6 fps, %7\nCarpeta: %8")
-				.arg(name, scene, browser.isEmpty() ? "sin enlazar" : browser, tracks, size)
+			QString::fromUtf8(
+				"Slot: %1\nEscena: %2\nTamaño según: %3\nAudio: %4\nVideo: %5 a %6 fps, %7\nCarpeta: %8")
+				.arg(name, scene, linked.isEmpty() ? "manual" : linked, tracks, size)
 				.arg((double)vc.fps_num / (vc.fps_den ? vc.fps_den : 1), 0, 'g', 4)
 				.arg(QString::fromStdString(vc.video_encoder_id), QString::fromStdString(c.path));
 		if (running)
@@ -897,9 +898,17 @@ void MultiSceneRecordDock::apply_size(const std::string &id, uint32_t width, uin
 					 QString::fromUtf8("Detené la grabación antes de cambiar la medida."));
 		break;
 	case SlotManager::SizePresetResult::NotFound:
-		QMessageBox::warning(this, "Navegador no encontrado",
-				     QString::fromUtf8("El navegador enlazado no está en la escena de este slot. "
-						       "Elegilo de nuevo en Configurar."));
+		QMessageBox::warning(this, "Fuente no encontrada",
+				     QString::fromUtf8("La fuente enlazada no está en la escena de este slot, o ahora "
+						       "no tiene imagen. Revisala en Configurar."));
+		break;
+	case SlotManager::SizePresetResult::NotResizable:
+		QMessageBox::information(this, "Medida enlazada",
+					 QString::fromUtf8(
+						 "Este slot copia el tamaño del lienzo o de una fuente que el "
+						 "plugin no puede cambiar, como una ventana.\n\nPara usar estas "
+						 "medidas, elegí un navegador o (manual) en Configurar, "
+						 "Match size to."));
 		break;
 	case SlotManager::SizePresetResult::Ok:
 		// OBS applies the browser's new size on its next frame.
@@ -951,18 +960,19 @@ bool collect_selected(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	return true;
 }
 
-constexpr int kNoMatch = 3;
+constexpr int kNoMatch = 4;
 
-// How well a source stands for a slot, best first: the slot's linked browser,
-// the slot's scene itself (nested), a browser inside the slot's scene.
-int match_rank(const SceneSlot::Config &c, const std::vector<size_link::BrowserItem> &browsers, const std::string &uuid,
+// How well a source stands for a slot, best first: the slot's linked source,
+// the slot's scene itself (nested), any source inside the slot's
+// scene. Rank 3 is for the caller: see follow_canvas_selection.
+int match_rank(const SceneSlot::Config &c, const std::vector<size_link::SourceItem> &sources, const std::string &uuid,
 	       const std::string &scene_name)
 {
 	if (!c.size_source_uuid.empty() && c.size_source_uuid == uuid)
 		return 0;
 	if (!scene_name.empty())
 		return c.scene_name == scene_name ? 1 : kNoMatch;
-	for (const auto &b : browsers)
+	for (const auto &b : sources)
 		if (b.uuid == uuid)
 			return 2;
 	return kNoMatch;
@@ -970,10 +980,11 @@ int match_rank(const SceneSlot::Config &c, const std::vector<size_link::BrowserI
 
 struct CanvasTarget {
 	SceneSlot::Config cfg;
-	std::vector<size_link::BrowserItem> browsers;
+	std::vector<size_link::SourceItem> sources;
 	std::vector<obs_sceneitem_t *> items; // referenced
 	size_t best = 0;
 	int best_rank = kNoMatch;
+	int best_ties = 0;
 	std::string best_uuid;
 };
 
@@ -987,8 +998,11 @@ bool collect_targets(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	const char *name = src ? obs_source_get_name(src) : nullptr;
 	if (!uuid || !name)
 		return true;
-	const int rank = match_rank(t->cfg, t->browsers, uuid, obs_scene_from_source(src) ? name : "");
+	const int rank = match_rank(t->cfg, t->sources, uuid, obs_scene_from_source(src) ? name : "");
+	if (rank < kNoMatch && rank == t->best_rank)
+		++t->best_ties;
 	if (rank < t->best_rank) {
+		t->best_ties = 0;
 		t->best_rank = rank;
 		t->best = t->items.size();
 		t->best_uuid = uuid;
@@ -1010,6 +1024,8 @@ void MultiSceneRecordDock::follow_canvas_selection()
 	CanvasSelection sel;
 	if (obs_scene_t *sc = obs_scene_from_source(scene))
 		obs_scene_enum_items(sc, collect_selected, &sel);
+	const char *edited = obs_source_get_name(scene);
+	const std::string edited_name = edited ? edited : "";
 	obs_source_release(scene);
 
 	// Nothing or several sources selected: ambiguous, keep the current row.
@@ -1024,7 +1040,11 @@ void MultiSceneRecordDock::follow_canvas_selection()
 	int best_rank = kNoMatch;
 	for (auto &s : SlotManager::instance().snapshot_slots().items) {
 		const SceneSlot::Config c = s->config();
-		const int rank = match_rank(c, size_link::list_browsers(c.scene_name), uuid, sel.scene_name);
+		int rank = match_rank(c, size_link::list_sources(c.scene_name), uuid, sel.scene_name);
+		// A slot that records the scene being edited contains everything in
+		// it, so a slot dedicated to the source's own scene goes first.
+		if (rank == 2 && c.scene_name == edited_name)
+			rank = 3;
 		// On a tie keep the row the user is already on.
 		if (rank < best_rank || (rank < kNoMatch && rank == best_rank && c.id == selected_id_)) {
 			best = c.id;
@@ -1043,13 +1063,14 @@ void MultiSceneRecordDock::select_on_canvas(const std::string &id)
 		return;
 	CanvasTarget t;
 	t.cfg = s->config();
-	t.browsers = size_link::list_browsers(t.cfg.scene_name);
+	t.sources = size_link::list_sources(t.cfg.scene_name);
 	if (obs_scene_t *sc = obs_scene_from_source(scene))
 		obs_scene_enum_items(sc, collect_targets, &t);
 	// Selected after the enumeration, so no scene lock is held while OBS
 	// reacts to the change. The preview selection is left alone when this
-	// scene does not contain the slot's browser.
-	if (t.best_rank < kNoMatch) {
+	// scene does not contain the slot's source.
+	// With no linked source and several candidates there is no right pick.
+	if (t.best_rank < 2 || (t.best_rank == 2 && t.best_ties == 0)) {
 		last_canvas_uuid_ = t.best_uuid;
 		for (size_t i = 0; i < t.items.size(); ++i)
 			obs_sceneitem_select(t.items[i], i == t.best);

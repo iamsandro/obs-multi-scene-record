@@ -254,8 +254,16 @@ SlotManager::SizePresetResult SlotManager::apply_size_preset(const std::string &
 	}
 
 	const bool linked = !cfg.size_source_uuid.empty() || !cfg.size_source_name.empty();
-	if (linked && !size_link::resize_source(cfg, width, height))
-		return SizePresetResult::NotFound;
+	if (linked) {
+		switch (size_link::resize_source(cfg, width, height)) {
+		case size_link::ResizeResult::Ok:
+			break;
+		case size_link::ResizeResult::NotFound:
+			return SizePresetResult::NotFound;
+		case size_link::ResizeResult::NotResizable:
+			return SizePresetResult::NotResizable;
+		}
+	}
 	return target->set_size_preset(width, height) ? SizePresetResult::Ok : SizePresetResult::Recording;
 }
 

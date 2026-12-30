@@ -111,10 +111,10 @@ SlotEditor::SlotEditor(QWidget *parent, SceneSlot::Config cfg) : QDialog(parent)
 	form->addRow("Resolution", res_wrap);
 
 	size_source_combo_ = new QComboBox;
-	size_source_combo_->setToolTip("Keep this slot's resolution equal to the size of a browser source\n"
+	size_source_combo_->setToolTip("Keep this slot's resolution equal to the OBS canvas or to a source\n"
 				       "in the scene. Changes made while recording apply after it stops.");
 	populate_size_source_combo();
-	form->addRow("Match size to browser", size_source_combo_);
+	form->addRow("Match size to", size_source_combo_);
 	connect(size_source_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
 		[this](int) { update_size_link_ui(); });
 	connect(scene_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -528,10 +528,19 @@ void SlotEditor::populate_size_source_combo()
 	size_source_combo_->clear();
 	size_source_combo_->addItem("(manual)");
 	int by_uuid = -1, by_name = -1;
-	for (const auto &b : size_link::list_browsers(scene)) {
+	std::vector<size_link::SourceItem> choices = size_link::list_sources(scene);
+	choices.insert(choices.begin(), size_link::canvas());
+	for (const auto &b : choices) {
+		// Hidden sources are only offered when already linked.
+		if (!b.visible && b.uuid != cfg_.size_source_uuid)
+			continue;
 		const QString uuid = QString::fromStdString(b.uuid);
 		const QString name = QString::fromStdString(b.name);
-		size_source_combo_->addItem(QString("%1  (%2x%3)").arg(name).arg(b.width).arg(b.height),
+		const QString type = QString::fromStdString(b.type);
+		const QString label = b.uuid == size_link::kCanvasUuid ? QString("OBS canvas")
+				      : type.isEmpty()                 ? name
+								       : name + " - " + type;
+		size_source_combo_->addItem(label + QString("  (%1x%2)").arg(b.width).arg(b.height),
 					    QVariantList{uuid, name, b.width, b.height});
 		const int idx = size_source_combo_->count() - 1;
 		if (by_uuid < 0 && !want_uuid.isEmpty() && uuid == want_uuid)
@@ -541,8 +550,8 @@ void SlotEditor::populate_size_source_combo()
 	}
 	int sel = by_uuid >= 0 ? by_uuid : by_name;
 	if (sel < 0 && !want_uuid.isEmpty() && scene == cfg_.scene_name) {
-		// Linked source is gone from this scene: keep the link visible.
-		size_source_combo_->addItem(QString("[missing] %1").arg(want_name),
+		// Linked source is gone or has no picture now: keep the link visible.
+		size_source_combo_->addItem(QString("[not available] %1").arg(want_name),
 					    QVariantList{want_uuid, want_name, cfg_.width, cfg_.height});
 		sel = size_source_combo_->count() - 1;
 	}

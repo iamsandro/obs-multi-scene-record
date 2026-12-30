@@ -584,7 +584,7 @@ static uint32_t encoder_safe(float v, uint32_t max)
 }
 
 struct EnumCtx {
-	std::vector<BrowserItem> *out;
+	std::vector<SourceItem> *out;
 	float sx = 1.0f;
 	float sy = 1.0f;
 };
@@ -602,9 +602,9 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	}
 
 	obs_source_t *src = obs_sceneitem_get_source(item);
-	const char *id = src ? obs_source_get_unversioned_id(src) : nullptr;
-	if (!id || strcmp(id, "browser_source") != 0)
+	if (!src || !(obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO))
 		return true;
+	const char *id = obs_source_get_unversioned_id(src);
 
 	const uint32_t w = obs_source_get_width(src);
 	const uint32_t h = obs_source_get_height(src);
@@ -626,20 +626,24 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 		fh = ((float)h - (float)(crop.top + crop.bottom)) * std::fabs(scale.y);
 	}
 
-	BrowserItem b;
+	SourceItem b;
 	const char *uuid = obs_source_get_uuid(src);
 	const char *name = obs_source_get_name(src);
 	b.uuid = uuid ? uuid : "";
 	b.name = name ? name : "";
+	const char *type = obs_source_get_display_name(obs_source_get_id(src));
+	b.type = type ? type : "";
+	b.browser = id && strcmp(id, "browser_source") == 0;
+	b.visible = obs_sceneitem_visible(item);
 	b.width = encoder_safe(fw * ctx->sx, 7680);
 	b.height = encoder_safe(fh * ctx->sy, 4320);
 	ctx->out->push_back(std::move(b));
 	return true;
 }
 
-std::vector<BrowserItem> list_browsers(const std::string &scene_name)
+std::vector<SourceItem> list_sources(const std::string &scene_name)
 {
-	std::vector<BrowserItem> out;
+	std::vector<SourceItem> out;
 	obs_source_t *src = fetch_scene_source(scene_name);
 	if (!src)
 		return out;
@@ -649,13 +653,30 @@ std::vector<BrowserItem> list_browsers(const std::string &scene_name)
 	return out;
 }
 
-// Finds the linked source among the scene's browsers: UUID first, then name.
-static bool resolve(const SceneSlot::Config &cfg, BrowserItem &out)
+SourceItem canvas()
+{
+	SourceItem c;
+	c.uuid = kCanvasUuid;
+	c.name = "Lienzo";
+	obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		c.width = encoder_safe((float)ovi.base_width, 7680);
+		c.height = encoder_safe((float)ovi.base_height, 4320);
+	}
+	return c;
+}
+
+// Finds the linked source in the scene: UUID first, then name.
+static bool resolve(const SceneSlot::Config &cfg, SourceItem &out)
 {
 	if (cfg.size_source_uuid.empty() && cfg.size_source_name.empty())
 		return false;
+	if (cfg.size_source_uuid == kCanvasUuid) {
+		out = canvas();
+		return out.width != 0;
+	}
 	bool found = false;
-	for (auto &b : list_browsers(cfg.scene_name)) {
+	for (auto &b : list_sources(cfg.scene_name)) {
 		if (!cfg.size_source_uuid.empty() && b.uuid == cfg.size_source_uuid) {
 			out = b;
 			return true;
@@ -670,7 +691,7 @@ static bool resolve(const SceneSlot::Config &cfg, BrowserItem &out)
 
 bool apply(SceneSlot::Config &cfg)
 {
-	BrowserItem hit;
+	SourceItem hit;
 	if (!resolve(cfg, hit) || (hit.width == cfg.width && hit.height == cfg.height))
 		return false;
 	cfg.width = hit.width;
@@ -678,21 +699,23 @@ bool apply(SceneSlot::Config &cfg)
 	return true;
 }
 
-bool resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height)
+ResizeResult resize_source(const SceneSlot::Config &cfg, uint32_t width, uint32_t height)
 {
-	BrowserItem hit;
+	SourceItem hit;
 	if (!resolve(cfg, hit))
-		return false;
+		return ResizeResult::NotFound;
+	if (!hit.browser)
+		return ResizeResult::NotResizable;
 	obs_source_t *src = obs_get_source_by_name(hit.name.c_str());
 	if (!src)
-		return false;
+		return ResizeResult::NotFound;
 	obs_data_t *d = obs_data_create();
 	obs_data_set_int(d, "width", width);
 	obs_data_set_int(d, "height", height);
 	obs_source_update(src, d); // merges: every other browser setting is kept
 	obs_data_release(d);
 	obs_source_release(src);
-	return true;
+	return ResizeResult::Ok;
 }
 
 } // namespace size_link
