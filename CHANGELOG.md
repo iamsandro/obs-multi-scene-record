@@ -51,6 +51,8 @@ following section headings as applicable:
 
 ### Fixed
 
+- A double click on a slot's stop button no longer starts a new recording. The
+  record and pause buttons ignore clicks for one second after each action.
 - The dock was hidden and floating after every OBS restart. It is now created
   before OBS restores the saved layout.
 
