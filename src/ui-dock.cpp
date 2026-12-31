@@ -4,6 +4,7 @@
 
 #include <obs.h>
 #include <obs-frontend-api.h>
+#include <util/platform.h>
 
 #include <QAction>
 #include <QCheckBox>
@@ -451,9 +452,10 @@ void SlotRow::elide()
 	subtitle->setText(subtitle->fontMetrics().elidedText(subtitle_text_, Qt::ElideRight, subtitle->width()));
 }
 
-void SlotRow::set_look(bool selected, bool recording, bool paused, bool enabled)
+void SlotRow::set_look(bool selected, bool recording, bool paused, bool enabled, bool busy)
 {
-	const int look = (selected ? 1 : 0) | (recording ? 2 : 0) | (paused ? 4 : 0) | (enabled ? 8 : 0);
+	const int look = (selected ? 1 : 0) | (recording ? 2 : 0) | (paused ? 4 : 0) | (enabled ? 8 : 0) |
+			 (busy ? 16 : 0);
 	if (look == look_)
 		return;
 	look_ = look;
@@ -467,7 +469,8 @@ void SlotRow::set_look(bool selected, bool recording, bool paused, bool enabled)
 					     : recording ? kRed.name()
 							 : QString("rgb(150,150,150)")));
 	const QColor fg = palette().color(QPalette::ButtonText);
-	rec_btn->setIcon(glyph(recording ? Glyph::Stop : Glyph::Record, enabled ? kRed : QColor(120, 120, 120)));
+	rec_btn->setIcon(
+		glyph(recording ? Glyph::Stop : Glyph::Record, enabled && !busy ? kRed : QColor(120, 120, 120)));
 	rec_btn->setToolTip(!enabled ? "Slot desactivado" : recording ? "Detener" : "Grabar");
 	rec_btn->setAccessibleName(rec_btn->toolTip());
 	pause_btn->setIcon(glyph(paused ? Glyph::Resume : Glyph::Pause, paused      ? kAmber
@@ -699,7 +702,7 @@ void MultiSceneRecordDock::refresh()
 			tip += QString::fromUtf8("\nEl encoder elegido no está disponible: se usa x264");
 		r->setToolTip(tip);
 
-		r->set_look(c.id == selected_id_, running, running && st.paused, c.enabled);
+		r->set_look(c.id == selected_id_, running, running && st.paused, c.enabled, cooling_down(c.id));
 		const bool horizontal = vc.width >= vc.height;
 		const QColor on = palette().color(QPalette::ButtonText);
 		const QColor off(110, 110, 110);
@@ -783,19 +786,50 @@ void MultiSceneRecordDock::on_stop_all()
 				  QString::fromUtf8("¿Detener las %1 grabaciones?").arg(running.size())) !=
 		    QMessageBox::Yes)
 		return;
-	for (auto &s : running)
+	for (auto &s : running) {
+		const std::string id = s->config().id;
+		show_stopping(id);
 		s->stop();
+		start_cooldown(id);
+	}
 	refresh();
+}
+
+constexpr int kCooldownMs = 1000; // above the slowest usual double click
+
+bool MultiSceneRecordDock::cooling_down(const std::string &key) const
+{
+	const auto it = cooldown_until_ns_.find(key);
+	return it != cooldown_until_ns_.end() && os_gettime_ns() < it->second;
+}
+
+void MultiSceneRecordDock::start_cooldown(const std::string &key)
+{
+	cooldown_until_ns_[key] = os_gettime_ns() + (uint64_t)kCooldownMs * 1000000;
+	QTimer::singleShot(kCooldownMs + 20, this, &MultiSceneRecordDock::refresh);
+}
+
+void MultiSceneRecordDock::show_stopping(const std::string &id)
+{
+	// Stopping blocks the UI until the file is closed: paint this first.
+	if (auto *r = row_for(id)) {
+		r->set_texts(r->title_text(), "Deteniendo...");
+		r->repaint();
+	}
 }
 
 void MultiSceneRecordDock::on_record(const std::string &id)
 {
+	if (cooling_down(id))
+		return;
 	select_row(id);
 	auto s = find_slot(id);
 	if (!s)
 		return;
 	if (s->is_running()) {
+		show_stopping(id);
 		s->stop();
+		start_cooldown(id);
 	} else if (!s->config().enabled) {
 		QMessageBox::information(this, "Slot desactivado",
 					 QString::fromUtf8("Activalo desde el menú de opciones de la fila."));
@@ -803,18 +837,24 @@ void MultiSceneRecordDock::on_record(const std::string &id)
 		QMessageBox::warning(this, "No se pudo grabar",
 				     QString::fromUtf8("Revisá en Configurar que la escena y la carpeta de "
 						       "salida existan. El detalle está en el registro de OBS."));
+	} else {
+		start_cooldown(id);
 	}
 	refresh();
 }
 
 void MultiSceneRecordDock::on_pause(const std::string &id)
 {
+	const std::string key = id + "/pause";
+	if (cooling_down(key))
+		return;
 	select_row(id);
 	auto s = find_slot(id);
 	if (!s || !s->is_running())
 		return;
 	switch (SlotManager::instance().pause_slot(id, !s->is_paused())) {
 	case SlotManager::PauseResult::Ok:
+		start_cooldown(key);
 		break;
 	case SlotManager::PauseResult::SharedEncoder:
 		QMessageBox::information(this, "No se puede pausar",
