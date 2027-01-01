@@ -113,6 +113,11 @@ To add or remove sizes, or change the defaults, open **Ajustes** (settings, the 
 
 Click the four-tiles icon at the top of the dock. The window shows one tile per slot, with exactly the area that slot records and the same controls as its row in the dock. The border is red while recording, amber while paused and blue when selected.
 
+Above each picture there is an audio bar:
+
+- **Speaker and level.** They show the sound reaching the slot's own audio tracks, which is what gets recorded. Green means there is audio. A crossed speaker means silence for two seconds, in amber if the slot is recording.
+- **Headphones.** Click to listen to that scene, even if it is not on air, and click again to stop. It replaces the one you were listening to; **Ctrl+click** adds or removes it without changing the others. It plays on the device set in OBS under **Settings → Audio → Monitoring Device** and doesn't change the slot's recording. If OBS also captures that device as desktop audio, what you listen to gets recorded there too. Closing the multiview stops it.
+
 - **F11** or **Pantalla completa** switches to full screen, and **Esc** leaves it.
 - Only scenes that have a slot are shown.
 - Closing the window doesn't stop any recording. It uses some GPU while open, so close or minimize it if OBS starts to lag.
