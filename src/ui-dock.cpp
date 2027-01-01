@@ -6,11 +6,22 @@
 #include <obs-frontend-api.h>
 #include <util/platform.h>
 #include <graphics/graphics.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <obs-nix-platform.h>
 #endif
 
 #include <QAction>
+#include <QCloseEvent>
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCursor>
@@ -808,8 +819,39 @@ MultiviewWindow::MultiviewWindow()
 		full_btn_->setText("Salir de pantalla completa");
 }
 
+void MultiviewWindow::adopt(QWidget *window)
+{
+	adopted_ = window;
+	window->winId(); // both need a native window
+	winId();
+	window->windowHandle()->setTransientParent(windowHandle());
+#ifdef _WIN32
+	// Qt applies the new owner the next time the window is shown; it is
+	// already visible, so change it now.
+	SetWindowLongPtrW(reinterpret_cast<HWND>(window->winId()), GWLP_HWNDPARENT, static_cast<LONG_PTR>(winId()));
+#endif
+	raise();
+	window->raise();
+	window->activateWindow();
+}
+
+void MultiviewWindow::close_adopted()
+{
+	// Windows destroys owned windows together with their owner, behind Qt's
+	// back. Close it properly before that.
+	if (adopted_)
+		adopted_->close();
+}
+
+void MultiviewWindow::closeEvent(QCloseEvent *e)
+{
+	close_adopted();
+	QWidget::closeEvent(e);
+}
+
 MultiviewWindow::~MultiviewWindow()
 {
+	close_adopted();
 	QSettings("OBS Studio", "multi-scene-record").setValue("multiview/geometry", saveGeometry());
 }
 
@@ -1346,8 +1388,37 @@ void MultiSceneRecordDock::on_pause(const std::string &id)
 	refresh();
 }
 
+static QWidget *interaction_window()
+{
+	for (auto *w : QApplication::topLevelWidgets())
+		if (w->isVisible() && w->inherits("OBSBasicInteraction"))
+			return w;
+	return nullptr;
+}
+
+void MultiSceneRecordDock::attach_interaction_to_multiview()
+{
+	// OBS makes its Interact window belong to the main window. Windows raises
+	// both together, and the main window then covers the multiview.
+	QWidget *w = interaction_window();
+	if (!w || !multiview_)
+		return;
+	multiview_->adopt(w);
+	connect(w, &QObject::destroyed, multiview_.data(), [this]() {
+		// Let the system finish choosing the next active window first.
+		QTimer::singleShot(50, this, [this]() {
+			// OBS replaces the window when another source is opened.
+			if (!multiview_ || multiview_->isMinimized() || interaction_window())
+				return;
+			multiview_->raise();
+			multiview_->activateWindow();
+		});
+	});
+}
+
 void MultiSceneRecordDock::on_interact(const std::string &id)
 {
+	const bool from_multiview = multiview_ && multiview_->isActiveWindow();
 	select_row(id);
 	auto s = find_slot(id);
 	if (!s)
@@ -1368,6 +1439,8 @@ void MultiSceneRecordDock::on_interact(const std::string &id)
 	if (obs_source_t *src = obs_get_source_by_name(name.c_str())) {
 		obs_frontend_open_source_interaction(src);
 		obs_source_release(src);
+		if (from_multiview)
+			attach_interaction_to_multiview();
 	}
 }
 

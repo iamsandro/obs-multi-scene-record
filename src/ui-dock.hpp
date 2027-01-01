@@ -140,6 +140,10 @@ public:
 	void set_tiles(std::vector<SlotTile> tiles); // takes ownership of the frames
 	void toggle_full_screen();
 
+	// Makes another top-level window belong to this one: it stays above it
+	// and is closed with it.
+	void adopt(QWidget *window);
+
 	std::vector<SlotTile> tiles;
 	QPushButton *start_all_btn = nullptr;
 	QPushButton *stop_all_btn = nullptr;
@@ -148,9 +152,12 @@ public:
 protected:
 	void resizeEvent(QResizeEvent *e) override;
 	void changeEvent(QEvent *e) override;
+	void closeEvent(QCloseEvent *e) override;
 
 private:
 	void arrange();
+	void close_adopted();
+	QPointer<QWidget> adopted_;
 	QGridLayout *grid_ = nullptr;
 	QWidget *area_ = nullptr;
 	QLabel *empty_ = nullptr;
@@ -195,6 +202,7 @@ private:
 	void on_record(const std::string &id);
 	void on_pause(const std::string &id);
 	void on_interact(const std::string &id);
+	void attach_interaction_to_multiview();
 	void on_configure(const std::string &id);
 	void on_toggle_enabled(const std::string &id);
 	void on_remove(const std::string &id);
