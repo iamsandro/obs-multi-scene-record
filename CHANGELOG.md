@@ -30,8 +30,9 @@ following section headings as applicable:
 - Horizontal, vertical and size controls on every row. They resize the linked
   browser source and the slot together.
 - Option to keep the **audio of off-air scenes** active, off by default.
-- Audio level of each slot's tracks in the multiview, and a button to listen to
-  a scene.
+- Full screen view of a single scene from the multiview.
+- Volume control, recorded audio indicator and a button to listen to a scene in
+  the multiview.
 - **Interact** button for slots whose scene has a browser source.
 - **Multiview** window: live preview and controls for every slot at once.
 - Optional per-slot **pause / resume**, off by default. Refused while another

@@ -115,9 +115,11 @@ Click the four-tiles icon at the top of the dock. The window shows one tile per 
 
 Above each picture there is an audio bar:
 
-- **Speaker and level.** They show the sound reaching the slot's own audio tracks, which is what gets recorded. Green means there is audio. A crossed speaker means silence for two seconds, in amber if the slot is recording.
+- **Speaker.** Green while the slot is recording and sound reaches its own audio tracks. Grey and crossed out otherwise, including after two seconds of silence. Hover over it for details.
+- **Volume.** The same control as in OBS's audio mixer, so it changes the recording too. If the scene has several sources with audio, it controls the one chosen in **Match size to**, or else the first one.
 - **Headphones.** Click to listen to that scene, even if it is not on air, and click again to stop. It replaces the one you were listening to; **Ctrl+click** adds or removes it without changing the others. It plays on the device set in OBS under **Settings → Audio → Monitoring Device** and doesn't change the slot's recording. If OBS also captures that device as desktop audio, what you listen to gets recorded there too. Closing the multiview stops it.
 
+- **Corners icon**, next to the headphones: shows that scene alone in full screen, with its controls. Click the picture to hide or show them. **Esc** or the same icon goes back to all the scenes.
 - **F11** or **Pantalla completa** switches to full screen, and **Esc** leaves it.
 - Only scenes that have a slot are shown.
 - Closing the window doesn't stop any recording. It uses some GPU while open, so close or minimize it if OBS starts to lag.
