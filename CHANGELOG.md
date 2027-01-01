@@ -30,6 +30,7 @@ following section headings as applicable:
 - Horizontal, vertical and size controls on every row. They resize the linked
   browser source and the slot together.
 - Option to keep the **audio of off-air scenes** active, off by default.
+- Browser address, captured window and source properties in the multiview.
 - Full screen view of a single scene from the multiview.
 - Volume control, recorded audio indicator and a button to listen to a scene in
   the multiview.
