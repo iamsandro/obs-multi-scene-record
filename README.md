@@ -15,6 +15,8 @@ An OBS Studio plugin that lets you record and clip from multiple scenes simultan
 - **Redesigned dock.** Each slot is a row with its own record/stop, orientation and size controls. The scene name is the title, with the linked source and audio track underneath, and the elapsed time while recording.
 - **Slot size linked to a source.** Match the OBS canvas, a browser, a window, a camera or any other source with a picture. When it changes size, the slot follows.
 - **Horizontal / vertical in one click.** Resizes the linked browser and the slot together. You choose the available sizes and the default for each orientation.
+- **Multiview.** A window with a live picture of every slot and its controls: record, stop, orientation and size.
+- **Audio from every scene at once.** Scenes that are not on air keep their sound. Optional, off by default.
 - **Pause and resume per slot.** Optional, off by default.
 - **Selection in sync with the preview.** Click a source in OBS and its slot gets selected, and the other way around. Handy with a "master" scene that contains the sources of all your other scenes.
 
@@ -103,6 +105,22 @@ To add or remove sizes, or change the defaults, open **Ajustes** (settings, the 
 - The size can't be changed while the scene is being recorded by a slot.
 - The slot uses the size the linked source has **in its scene**. If you scaled it there, the slot gets the scaled size. Odd values are rounded down to even ones.
 - Slots record from the top left corner of the scene, so keep the linked source at position 0, 0.
+
+### Multiview
+
+Click the four-tiles icon at the top of the dock. The window shows one tile per slot, with exactly the area that slot records and the same controls as its row in the dock. The border is red while recording, amber while paused and blue when selected.
+
+- **F11** or **Pantalla completa** switches to full screen, and **Esc** leaves it.
+- Only scenes that have a slot are shown.
+- Closing the window doesn't stop any recording. It uses some GPU while open, so close or minimize it if OBS starts to lag.
+
+### Audio of scenes that are not on air
+
+OBS only mixes the audio of the scene on air, so a slot recording another scene gets no sound. To change that, turn on **Ajustes → Mantener activo el audio de todas las escenas con slot** (keep the audio of every scene with a slot active).
+
+- All slots share OBS's 6 audio tracks. In **Edit → Advanced Audio Properties**, leave each source only on the track of its own slot. When you turn the option on, the plugin lists the sources that would be heard in another slot's video.
+- The audio also goes into OBS's own stream and recording, on those same tracks.
+- It works best on OBS 32 or later. On older versions the audio can dip for a moment when you switch scenes with a fade; use the **Cut** transition to avoid it.
 
 ### Pausing
 

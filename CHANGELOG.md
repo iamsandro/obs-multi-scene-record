@@ -29,6 +29,8 @@ following section headings as applicable:
   slot stops.
 - Horizontal, vertical and size controls on every row. They resize the linked
   browser source and the slot together.
+- Option to keep the **audio of off-air scenes** active, off by default.
+- **Multiview** window: live preview and controls for every slot at once.
 - Optional per-slot **pause / resume**, off by default. Refused while another
   running slot shares the same video encoder.
 - Dock settings: pause button, list of recording sizes, and the default size
