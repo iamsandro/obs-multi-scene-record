@@ -1,15 +1,20 @@
 #pragma once
 
+#include <obs.h>
+
 #include <QFrame>
+#include <QPointer>
 #include <QString>
 #include <QWidget>
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
 class QAction;
+class QGridLayout;
 class QLabel;
 class QPushButton;
 class QTimer;
@@ -25,6 +30,7 @@ struct SlotSize {
 // Dock-wide preferences, shared by every slot and scene collection.
 struct DockSettings {
 	bool allow_pause = false;
+	bool keep_audio = false; // audio of off-air scenes stays active
 	std::vector<SlotSize> sizes;
 	SlotSize default_horizontal;
 	SlotSize default_vertical;
@@ -74,13 +80,90 @@ private:
 	int look_ = -1;
 };
 
+// Live picture of a scene, cropped to exactly what its slot records.
+class ScenePreview : public QWidget {
+	Q_OBJECT
+public:
+	explicit ScenePreview(QWidget *parent = nullptr);
+	~ScenePreview();
+
+	void set_target(const std::string &scene_name, uint32_t width, uint32_t height);
+	void set_rendering(bool on);
+	QPaintEngine *paintEngine() const override { return nullptr; } // drawn by OBS
+
+signals:
+	void clicked();
+
+protected:
+	bool event(QEvent *e) override;
+	void paintEvent(QPaintEvent *e) override;
+	void resizeEvent(QResizeEvent *e) override;
+	void mousePressEvent(QMouseEvent *e) override;
+
+private:
+	void create_display();
+	void destroy_display();
+	void release_scene();
+	QSize pixel_size() const;
+	static void draw(void *param, uint32_t cx, uint32_t cy);
+
+	obs_display_t *display_ = nullptr;
+	std::string scene_name_;
+
+	// Shared with the graphics thread. Only a weak reference is held, so an
+	// open preview never delays closing a scene collection.
+	std::mutex mtx_;
+	obs_weak_source_t *scene_ = nullptr;
+	uint32_t width_ = 0;
+	uint32_t height_ = 0;
+};
+
+// One preview with its controls.
+struct SlotTile {
+	QFrame *frame = nullptr;
+	ScenePreview *preview = nullptr;
+	SlotRow *row = nullptr;
+	int look = -1;
+};
+
+// Window with every slot at once. Deleted when closed, which also stops
+// rendering the previews.
+class MultiviewWindow : public QWidget {
+	Q_OBJECT
+public:
+	MultiviewWindow();
+	~MultiviewWindow();
+
+	void set_tiles(std::vector<SlotTile> tiles); // takes ownership of the frames
+	void toggle_full_screen();
+
+	std::vector<SlotTile> tiles;
+	QPushButton *start_all_btn = nullptr;
+	QPushButton *stop_all_btn = nullptr;
+	QLabel *status = nullptr;
+
+protected:
+	void resizeEvent(QResizeEvent *e) override;
+	void changeEvent(QEvent *e) override;
+
+private:
+	void arrange();
+	QGridLayout *grid_ = nullptr;
+	QWidget *area_ = nullptr;
+	QLabel *empty_ = nullptr;
+	QPushButton *full_btn_ = nullptr;
+	int columns_ = 0;
+};
+
 class MultiSceneRecordDock : public QWidget {
 	Q_OBJECT
 public:
 	explicit MultiSceneRecordDock(QWidget *parent = nullptr);
 	~MultiSceneRecordDock();
 
-	void stop_timer();
+	// Stops the timers and closes the multiview. Must run before OBS shuts
+	// its graphics down.
+	void shutdown_ui();
 
 public slots:
 	// Syncs the rows with the slot list and each slot's true state. Rows are
@@ -91,6 +174,9 @@ private:
 	void rebuild_rows();
 	SlotRow *make_row(const std::string &id);
 	SlotRow *row_for(const std::string &id) const;
+	SlotTile make_tile(const std::string &id);
+	void open_multiview();
+	QWidget *popup_parent(); // the window the user is working in
 
 	void on_add();
 	void on_settings();
@@ -122,6 +208,8 @@ private:
 	QPushButton *stop_all_btn_ = nullptr;
 	QPushButton *add_btn_ = nullptr;
 	QToolButton *settings_btn_ = nullptr;
+	QToolButton *multiview_btn_ = nullptr;
+	QPointer<MultiviewWindow> multiview_;
 	QVBoxLayout *rows_layout_ = nullptr;
 	QLabel *empty_label_ = nullptr;
 	QLabel *status_label_ = nullptr;

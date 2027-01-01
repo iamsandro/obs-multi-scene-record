@@ -1,6 +1,10 @@
 #include "manager.hpp"
 #include "plugin-main.hpp"
 
+#include <algorithm>
+#include <mutex>
+#include <vector>
+
 SlotManager &SlotManager::instance()
 {
 	static SlotManager m;
@@ -1048,4 +1052,344 @@ void SlotManager::save_cb(obs_data_t *save_data, bool saving, void *ptr)
 		self->save_to(save_data);
 	else
 		self->load_from(save_data);
+}
+
+// =============================================================================
+// audio of off-air scenes
+// =============================================================================
+
+namespace {
+
+constexpr const char *kKeeperId = "msr_audio_keeper";
+
+// Since 32.0 libobs mixes a source found twice in the active tree exactly
+// once, straight into the output, and every scene skips it. There the keeper
+// lists each child twice and leaves all the mixing to libobs, which decides
+// within a single audio tick. Older versions add up every occurrence, so the
+// keeper lists children once and mixes only those that are not on air.
+int keeper_copies()
+{
+	static const int copies = obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 0) ? 2 : 1;
+	return copies;
+}
+
+struct Keeper {
+	obs_source_t *self = nullptr;
+	std::mutex mtx;                       // guards children
+	std::vector<obs_source_t *> children; // strong references
+};
+
+void collect_source(obs_source_t *, obs_source_t *child, void *param)
+{
+	static_cast<std::vector<obs_source_t *> *>(param)->push_back(child);
+}
+
+const char *keeper_name(void *)
+{
+	return "Multi-Scene Record audio";
+}
+
+void *keeper_create(obs_data_t *, obs_source_t *source)
+{
+	auto *k = new Keeper;
+	k->self = source;
+	return k;
+}
+
+void keeper_destroy(void *data)
+{
+	auto *k = static_cast<Keeper *>(data);
+	for (auto *c : k->children)
+		obs_source_release(c);
+	delete k;
+}
+
+void keeper_enum(void *data, obs_source_enum_proc_t cb, void *param)
+{
+	auto *k = static_cast<Keeper *>(data);
+	std::vector<obs_source_t *> children;
+	{
+		std::lock_guard<std::mutex> lk(k->mtx);
+		for (auto *c : k->children)
+			if (auto *ref = obs_source_get_ref(c))
+				children.push_back(ref);
+	}
+	for (auto *c : children) {
+		for (int i = 0; i < keeper_copies(); ++i)
+			cb(k->self, c, param);
+		obs_source_release(c);
+	}
+}
+
+// Everything already audible through the other output channels. Read on every
+// audio tick, so a scene switch neither doubles nor drops a source.
+void collect_on_air(obs_source_t *self, std::vector<obs_source_t *> &on_air)
+{
+	for (uint32_t ch = 0; ch < MAX_CHANNELS; ++ch) {
+		obs_source_t *root = obs_get_output_source(ch);
+		if (root && root != self) {
+			on_air.push_back(root);
+			obs_source_enum_active_tree(root, collect_source, &on_air);
+		}
+		obs_source_release(root);
+	}
+}
+
+bool keeper_audio_render(void *data, uint64_t *ts_out, struct obs_source_audio_mix *out, uint32_t mixers,
+			 size_t channels, size_t sample_rate)
+{
+	if (keeper_copies() > 1)
+		return false; // libobs mixes the children
+
+	auto *k = static_cast<Keeper *>(data);
+	std::vector<obs_source_t *> children;
+	{
+		std::lock_guard<std::mutex> lk(k->mtx);
+		for (auto *c : k->children)
+			if (auto *ref = obs_source_get_ref(c))
+				children.push_back(ref);
+	}
+	std::vector<obs_source_t *> on_air; // only compared, never dereferenced
+	collect_on_air(k->self, on_air);
+
+	uint64_t timestamp = 0;
+	std::vector<obs_source_t *> playing;
+	for (auto *c : children) {
+		if (std::find(on_air.begin(), on_air.end(), c) != on_air.end() || obs_source_audio_pending(c))
+			continue;
+		const uint64_t ts = obs_source_get_audio_timestamp(c);
+		if (!ts)
+			continue;
+		playing.push_back(c);
+		if (!timestamp || ts < timestamp)
+			timestamp = ts;
+	}
+	for (auto *c : playing) {
+		const uint64_t ts = obs_source_get_audio_timestamp(c);
+		const size_t pos = (size_t)ns_to_audio_frames(sample_rate, ts - timestamp);
+		if (pos >= AUDIO_OUTPUT_FRAMES)
+			continue;
+		struct obs_source_audio_mix child;
+		obs_source_get_audio_mix(c, &child);
+		for (size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
+			if (!(mixers & (1u << mix)))
+				continue;
+			for (size_t ch = 0; ch < channels; ++ch) {
+				float *dst = out->output[mix].data[ch];
+				const float *src = child.output[mix].data[ch];
+				if (!dst || !src)
+					continue;
+				for (size_t i = pos; i < AUDIO_OUTPUT_FRAMES; ++i)
+					dst[i] += src[i - pos];
+			}
+		}
+	}
+	for (auto *c : children)
+		obs_source_release(c);
+	*ts_out = timestamp;
+	return timestamp != 0;
+}
+
+struct KeeperState {
+	bool enabled = false;
+	bool suspended = true; // until the first scene collection has loaded
+	obs_source_t *source = nullptr;
+	uint32_t channel = 0;
+};
+KeeperState g_keeper;
+
+// Audio sources a scene would play on air: visible items, nested scenes and
+// groups included. Returned with a reference each.
+std::vector<obs_source_t *> scene_audio_sources(const std::string &scene_name)
+{
+	std::vector<obs_source_t *> out;
+	obs_source_t *scene = obs_get_source_by_name(scene_name.c_str());
+	if (scene && obs_scene_from_source(scene)) {
+		obs_source_enum_active_tree(
+			scene,
+			[](obs_source_t *, obs_source_t *child, void *param) {
+				const uint32_t flags = obs_source_get_output_flags(child);
+				if (!(flags & OBS_SOURCE_AUDIO) || (flags & OBS_SOURCE_COMPOSITE))
+					return;
+				auto *v = static_cast<std::vector<obs_source_t *> *>(param);
+				if (std::find(v->begin(), v->end(), child) == v->end())
+					if (auto *ref = obs_source_get_ref(child))
+						v->push_back(ref);
+			},
+			&out);
+	}
+	obs_source_release(scene);
+	return out;
+}
+
+void set_children(Keeper *k, const std::vector<obs_source_t *> &want)
+{
+	std::vector<obs_source_t *> have;
+	{
+		std::lock_guard<std::mutex> lk(k->mtx);
+		have = k->children;
+	}
+	// The list and libobs' activation counts must change in step: a child is
+	// listed only between add_active_child and remove_active_child.
+	for (auto *c : have) {
+		if (std::find(want.begin(), want.end(), c) != want.end())
+			continue;
+		{
+			std::lock_guard<std::mutex> lk(k->mtx);
+			k->children.erase(std::find(k->children.begin(), k->children.end(), c));
+		}
+		for (int i = 0; i < keeper_copies(); ++i)
+			obs_source_remove_active_child(k->self, c);
+		obs_source_release(c);
+	}
+	for (auto *c : want) {
+		if (std::find(have.begin(), have.end(), c) != have.end())
+			continue;
+		// One activation per listed copy, or the counts would not balance.
+		int added = 0;
+		while (added < keeper_copies() && obs_source_add_active_child(k->self, c))
+			++added;
+		if (added < keeper_copies()) {
+			while (added-- > 0)
+				obs_source_remove_active_child(k->self, c);
+			continue;
+		}
+		if (auto *ref = obs_source_get_ref(c)) {
+			std::lock_guard<std::mutex> lk(k->mtx);
+			k->children.push_back(ref);
+		} else {
+			while (added-- > 0)
+				obs_source_remove_active_child(k->self, c);
+		}
+	}
+}
+
+void remove_keeper()
+{
+	if (!g_keeper.source)
+		return;
+	auto *k = static_cast<Keeper *>(obs_obj_get_data(g_keeper.source));
+	set_children(k, {});
+	obs_source_t *current = obs_get_output_source(g_keeper.channel);
+	if (current == g_keeper.source)
+		obs_set_output_source(g_keeper.channel, nullptr);
+	obs_source_release(current);
+	obs_source_release(g_keeper.source);
+	g_keeper.source = nullptr;
+}
+
+} // namespace
+
+void keep_audio::register_source()
+{
+	static obs_source_info info = {};
+	info.id = kKeeperId;
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	info.output_flags = OBS_SOURCE_COMPOSITE | OBS_SOURCE_CAP_DISABLED | OBS_SOURCE_DO_NOT_SELF_MONITOR;
+	info.get_name = keeper_name;
+	info.create = keeper_create;
+	info.destroy = keeper_destroy;
+	info.enum_active_sources = keeper_enum;
+	info.audio_render = keeper_audio_render;
+	obs_register_source(&info);
+}
+
+void keep_audio::sync()
+{
+	if (!g_keeper.enabled || g_keeper.suspended) {
+		remove_keeper();
+		return;
+	}
+	if (!g_keeper.source) {
+		g_keeper.source = obs_source_create_private(kKeeperId, "Multi-Scene Record audio", nullptr);
+		if (!g_keeper.source)
+			return;
+	}
+	obs_source_t *current = obs_get_output_source(g_keeper.channel);
+	const bool placed = current == g_keeper.source;
+	obs_source_release(current);
+	if (!placed) {
+		// OBS uses the first channels; take the last free one.
+		uint32_t ch = MAX_CHANNELS;
+		while (ch > 8) {
+			obs_source_t *used = obs_get_output_source(--ch);
+			obs_source_release(used);
+			if (!used)
+				break;
+		}
+		g_keeper.channel = ch;
+		obs_set_output_source(ch, g_keeper.source);
+	}
+
+	std::vector<obs_source_t *> want;
+	for (auto &s : SlotManager::instance().snapshot_slots().items) {
+		const auto &c = s->config();
+		if (!c.enabled)
+			continue;
+		for (auto *src : scene_audio_sources(c.scene_name)) {
+			if (std::find(want.begin(), want.end(), src) == want.end())
+				want.push_back(src);
+			else
+				obs_source_release(src);
+		}
+	}
+	set_children(static_cast<Keeper *>(obs_obj_get_data(g_keeper.source)), want);
+	for (auto *src : want)
+		obs_source_release(src);
+}
+
+void keep_audio::set_enabled(bool enabled)
+{
+	if (enabled != g_keeper.enabled)
+		blog(LOG_INFO, "[multi-scene-rec] audio of off-air scenes: %s", enabled ? "kept active" : "off");
+	g_keeper.enabled = enabled;
+	sync();
+}
+
+void keep_audio::suspend()
+{
+	g_keeper.suspended = true;
+	remove_keeper();
+}
+
+void keep_audio::resume()
+{
+	g_keeper.suspended = false;
+	sync();
+}
+
+std::vector<keep_audio::Leak> keep_audio::find_leaks()
+{
+	struct Entry {
+		SceneSlot::Config cfg;
+		std::vector<obs_source_t *> sources;
+	};
+	std::vector<Entry> entries;
+	for (auto &s : SlotManager::instance().snapshot_slots().items)
+		if (s->config().enabled)
+			entries.push_back({s->config(), scene_audio_sources(s->config().scene_name)});
+
+	std::vector<Leak> leaks;
+	std::vector<obs_source_t *> seen;
+	for (auto &from : entries) {
+		for (auto *src : from.sources) {
+			if (std::find(seen.begin(), seen.end(), src) != seen.end())
+				continue;
+			seen.push_back(src);
+			Leak leak;
+			const char *name = obs_source_get_name(src);
+			leak.source = name ? name : "";
+			const uint32_t tracks = obs_source_get_audio_mixers(src);
+			for (auto &to : entries)
+				if ((tracks & to.cfg.audio_tracks) &&
+				    std::find(to.sources.begin(), to.sources.end(), src) == to.sources.end())
+					leak.scenes.push_back(to.cfg.scene_name);
+			if (!leak.scenes.empty())
+				leaks.push_back(std::move(leak));
+		}
+	}
+	for (auto &e : entries)
+		for (auto *src : e.sources)
+			obs_source_release(src);
+	return leaks;
 }

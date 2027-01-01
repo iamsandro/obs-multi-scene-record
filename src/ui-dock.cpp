@@ -5,6 +5,10 @@
 #include <obs.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
+#include <graphics/graphics.h>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <obs-nix-platform.h>
+#endif
 
 #include <QAction>
 #include <QCheckBox>
@@ -28,6 +32,10 @@
 #include <QScrollArea>
 #include <QTimer>
 #include <QToolButton>
+#include <QGridLayout>
+#include <QPlatformSurfaceEvent>
+#include <QShortcut>
+#include <QWindow>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -40,7 +48,7 @@ const std::vector<SlotSize> kBuiltinSizes = {{1920, 1080}, {810, 1080}, {720, 96
 const QColor kRed(232, 72, 72);
 const QColor kAmber(230, 160, 50);
 
-enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings };
+enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview };
 
 // Painted rather than taken from a font or theme, so the icons look the same
 // with every OBS theme and system font.
@@ -68,6 +76,10 @@ QIcon glyph(Glyph g, const QColor &color)
 		p.drawPolygon(tri, 3);
 		break;
 	}
+	case Glyph::Multiview: // four tiles
+		for (int i = 0; i < 4; ++i)
+			p.drawRoundedRect(i % 2 ? 26 : 6, i / 2 ? 26 : 8, 16, 14, 2, 2);
+		break;
 	case Glyph::Settings: // sliders
 		for (int i = 0; i < 3; ++i) {
 			const int y = 12 + i * 12, knob = i == 1 ? 30 : 16;
@@ -181,6 +193,7 @@ DockSettings DockSettings::load()
 	QSettings q("OBS Studio", "multi-scene-record");
 	DockSettings d;
 	d.allow_pause = q.value("dock/allow_pause", false).toBool();
+	d.keep_audio = q.value("dock/keep_audio", false).toBool();
 	for (const QString &t : q.value("dock/sizes").toStringList()) {
 		const SlotSize s = parse_size(t);
 		if (s.w && std::find(d.sizes.begin(), d.sizes.end(), s) == d.sizes.end())
@@ -205,6 +218,7 @@ void DockSettings::save() const
 	for (const auto &s : sizes)
 		list << size_text(s.w, s.h);
 	q.setValue("dock/allow_pause", allow_pause);
+	q.setValue("dock/keep_audio", keep_audio);
 	q.setValue("dock/sizes", list);
 	q.setValue("dock/default_horizontal", size_text(default_horizontal.w, default_horizontal.h));
 	q.setValue("dock/default_vertical", size_text(default_vertical.w, default_vertical.h));
@@ -259,6 +273,46 @@ bool edit_settings(QWidget *parent, DockSettings &settings)
 						   "menú de la fila, Configurar, Video encoder.")
 					 .arg(groups.join("\n"));
 		QMessageBox::information(&dlg, "Pausa activada", msg);
+	});
+
+	auto *audio = new QCheckBox(QString::fromUtf8("Mantener activo el audio de todas las escenas con slot"));
+	audio->setObjectName("msrKeepAudio");
+	audio->setChecked(d.keep_audio);
+	auto *audio_note = new QLabel(QString::fromUtf8(
+		"OBS silencia las escenas que no están al aire. Con esto se graban con sonido aunque estés viendo otra. "
+		"Cada fuente debe tener su propia pista."));
+	audio_note->setWordWrap(true);
+	audio_note->setStyleSheet("color:rgb(150,150,150);");
+	auto *audio_box = new QGroupBox("Audio");
+	auto *audio_lay = new QVBoxLayout(audio_box);
+	audio_lay->addWidget(audio);
+	audio_lay->addWidget(audio_note);
+
+	QObject::connect(audio, &QCheckBox::toggled, &dlg, [&dlg](bool on) {
+		if (!on)
+			return;
+		QString msg =
+			QString::fromUtf8("El audio de todas las escenas con slot va a sonar a la vez en la mezcla "
+					  "de OBS. Si transmitís o usás la grabación normal de OBS, también "
+					  "entra ahí.\n\n");
+		const auto leaks = keep_audio::find_leaks();
+		if (leaks.empty()) {
+			msg += QString::fromUtf8(
+				"Las pistas están bien separadas: ninguna escena se va a oír en el video "
+				"de otra.");
+		} else {
+			msg += QString::fromUtf8("Atención: estas fuentes se van a oír en videos de otras escenas:\n");
+			for (size_t i = 0; i < leaks.size() && i < 8; ++i) {
+				QStringList scenes;
+				for (const auto &n : leaks[i].scenes)
+					scenes << QString::fromStdString(n);
+				msg += QString::fromUtf8("\n• %1: %2")
+					       .arg(QString::fromStdString(leaks[i].source), scenes.join(", "));
+			}
+			msg += QString::fromUtf8("\n\nPara separarlas: en OBS, Editar, Propiedades avanzadas de audio, "
+						 "dejá marcada en cada fuente solo la pista de su slot.");
+		}
+		QMessageBox::information(&dlg, "Audio de todas las escenas", msg);
 	});
 
 	auto *list = new QListWidget;
@@ -361,12 +415,14 @@ bool edit_settings(QWidget *parent, DockSettings &settings)
 			 &QDialog::reject);
 
 	auto *lay = new QVBoxLayout(&dlg);
+	lay->addWidget(audio_box);
 	lay->addWidget(pause_box);
 	lay->addWidget(size_box);
 	lay->addWidget(buttons);
 	if (dlg.exec() != QDialog::Accepted)
 		return false;
 	d.allow_pause = pause->isChecked();
+	d.keep_audio = audio->isChecked();
 	settings = d;
 	return true;
 }
@@ -502,12 +558,308 @@ void SlotRow::resizeEvent(QResizeEvent *e)
 }
 
 // =============================================================================
+// multiview
+// =============================================================================
+
+ScenePreview::ScenePreview(QWidget *parent) : QWidget(parent)
+{
+	setAttribute(Qt::WA_PaintOnScreen);
+	setAttribute(Qt::WA_StaticContents);
+	setAttribute(Qt::WA_NoSystemBackground);
+	setAttribute(Qt::WA_OpaquePaintEvent);
+	setAttribute(Qt::WA_DontCreateNativeAncestors);
+	setAttribute(Qt::WA_NativeWindow);
+	setMinimumSize(160, 90);
+}
+
+ScenePreview::~ScenePreview()
+{
+	destroy_display();
+	release_scene();
+}
+
+QSize ScenePreview::pixel_size() const
+{
+	return size() * devicePixelRatioF();
+}
+
+void ScenePreview::create_display()
+{
+	if (display_ || !windowHandle() || !windowHandle()->isExposed())
+		return;
+	const QSize px = pixel_size();
+	gs_init_data info = {};
+	info.cx = (uint32_t)std::max(px.width(), 1);
+	info.cy = (uint32_t)std::max(px.height(), 1);
+	info.format = GS_BGRA;
+	info.zsformat = GS_ZS_NONE;
+#if defined(_WIN32)
+	info.window.hwnd = (void *)winId();
+#elif defined(__APPLE__)
+	info.window.view = (id)winId();
+#else
+	if (obs_get_nix_platform() != OBS_NIX_PLATFORM_X11_EGL)
+		return; // no previews on Wayland; the controls still work
+	info.window.id = (uint32_t)winId();
+	info.window.display = obs_get_nix_platform_display();
+#endif
+	display_ = obs_display_create(&info, 0xFF1E1E1E);
+	if (display_)
+		obs_display_add_draw_callback(display_, &ScenePreview::draw, this);
+}
+
+void ScenePreview::destroy_display()
+{
+	if (!display_)
+		return;
+	obs_display_remove_draw_callback(display_, &ScenePreview::draw, this);
+	obs_display_destroy(display_);
+	display_ = nullptr;
+}
+
+void ScenePreview::set_rendering(bool on)
+{
+	if (display_)
+		obs_display_set_enabled(display_, on);
+}
+
+void ScenePreview::release_scene()
+{
+	obs_weak_source_t *weak;
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		weak = scene_;
+		scene_ = nullptr;
+	}
+	if (!weak)
+		return;
+	if (obs_source_t *src = obs_weak_source_get_source(weak)) {
+		obs_source_dec_showing(src);
+		obs_source_release(src);
+	}
+	obs_weak_source_release(weak);
+}
+
+void ScenePreview::set_target(const std::string &scene_name, uint32_t width, uint32_t height)
+{
+	bool stale;
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		width_ = width;
+		height_ = height;
+		stale = !scene_ || obs_weak_source_expired(scene_);
+	}
+	if (!stale && scene_name == scene_name_)
+		return;
+	release_scene();
+	scene_name_ = scene_name;
+	obs_source_t *src = obs_get_source_by_name(scene_name.c_str());
+	if (src && obs_scene_from_source(src)) {
+		// Keeps browsers and captures of an off-air scene running.
+		obs_source_inc_showing(src);
+		std::lock_guard<std::mutex> lk(mtx_);
+		scene_ = obs_source_get_weak_source(src);
+	}
+	obs_source_release(src);
+}
+
+void ScenePreview::draw(void *param, uint32_t cx, uint32_t cy)
+{
+	auto *self = static_cast<ScenePreview *>(param);
+	obs_source_t *src = nullptr;
+	uint32_t w, h;
+	{
+		std::lock_guard<std::mutex> lk(self->mtx_);
+		if (self->scene_)
+			src = obs_weak_source_get_source(self->scene_);
+		w = self->width_;
+		h = self->height_;
+	}
+	if (src && w && h && cx && cy) {
+		const float scale = std::min((float)cx / (float)w, (float)cy / (float)h);
+		const int dw = std::max((int)((float)w * scale), 1);
+		const int dh = std::max((int)((float)h * scale), 1);
+
+		gs_viewport_push();
+		gs_projection_push();
+		gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+		gs_set_viewport(((int)cx - dw) / 2, ((int)cy - dh) / 2, dw, dh);
+
+		// Black frame first: empty areas are recorded as black.
+		gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+		vec4 black;
+		vec4_set(&black, 0.0f, 0.0f, 0.0f, 1.0f);
+		gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &black);
+		while (gs_effect_loop(solid, "Solid"))
+			gs_draw_sprite(nullptr, 0, w, h);
+
+		obs_source_video_render(src);
+
+		gs_projection_pop();
+		gs_viewport_pop();
+	}
+	obs_source_release(src);
+}
+
+bool ScenePreview::event(QEvent *e)
+{
+	// The native window can go away before the widget does.
+	if (e->type() == QEvent::PlatformSurface && static_cast<QPlatformSurfaceEvent *>(e)->surfaceEventType() ==
+							    QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+		destroy_display();
+	return QWidget::event(e);
+}
+
+void ScenePreview::paintEvent(QPaintEvent *)
+{
+	create_display();
+}
+
+void ScenePreview::resizeEvent(QResizeEvent *e)
+{
+	QWidget::resizeEvent(e);
+	create_display();
+	const QSize px = pixel_size();
+	if (display_)
+		obs_display_resize(display_, (uint32_t)std::max(px.width(), 1), (uint32_t)std::max(px.height(), 1));
+}
+
+void ScenePreview::mousePressEvent(QMouseEvent *e)
+{
+	if (e->button() == Qt::LeftButton)
+		emit clicked();
+}
+
+MultiviewWindow::MultiviewWindow()
+{
+	setObjectName("msrMultiview");
+	setWindowTitle(QString::fromUtf8("Multi-Scene Record - Vista múltiple"));
+	setAttribute(Qt::WA_DeleteOnClose);
+
+	start_all_btn = new QPushButton;
+	start_all_btn->setIcon(glyph(Glyph::Record, kRed));
+	stop_all_btn = new QPushButton;
+	stop_all_btn->setIcon(glyph(Glyph::Stop, kRed));
+	status = new QLabel;
+	full_btn_ = new QPushButton("Pantalla completa");
+	connect(full_btn_, &QPushButton::clicked, this, &MultiviewWindow::toggle_full_screen);
+	connect(new QShortcut(QKeySequence(Qt::Key_F11), this), &QShortcut::activated, this,
+		&MultiviewWindow::toggle_full_screen);
+	connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this, [this]() {
+		if (isFullScreen())
+			toggle_full_screen();
+	});
+
+	auto *top = new QHBoxLayout;
+	top->addWidget(start_all_btn);
+	top->addWidget(stop_all_btn);
+	top->addWidget(status);
+	top->addStretch();
+	top->addWidget(full_btn_);
+
+	empty_ = new QLabel(QString::fromUtf8("Todavía no hay slots. Agregalos desde el panel Multi-Scene Record."));
+	empty_->setAlignment(Qt::AlignCenter);
+	area_ = new QWidget;
+	grid_ = new QGridLayout(area_);
+	grid_->setContentsMargins(0, 0, 0, 0);
+	grid_->setSpacing(6);
+
+	auto *lay = new QVBoxLayout(this);
+	lay->setContentsMargins(6, 6, 6, 6);
+	lay->addLayout(top);
+	lay->addWidget(empty_, 1);
+	lay->addWidget(area_, 1);
+
+	resize(1280, 760);
+	restoreGeometry(QSettings("OBS Studio", "multi-scene-record").value("multiview/geometry").toByteArray());
+	if (isFullScreen())
+		full_btn_->setText("Salir de pantalla completa");
+}
+
+MultiviewWindow::~MultiviewWindow()
+{
+	QSettings("OBS Studio", "multi-scene-record").setValue("multiview/geometry", saveGeometry());
+}
+
+void MultiviewWindow::toggle_full_screen()
+{
+	setWindowState(windowState() ^ Qt::WindowFullScreen);
+}
+
+void MultiviewWindow::set_tiles(std::vector<SlotTile> next)
+{
+	// deleteLater: this can run from inside one of a tile's own signals.
+	for (auto &t : tiles) {
+		t.frame->hide();
+		grid_->removeWidget(t.frame);
+		t.frame->deleteLater();
+	}
+	tiles = std::move(next);
+	empty_->setVisible(tiles.empty());
+	area_->setVisible(!tiles.empty());
+	columns_ = 0;
+	arrange();
+}
+
+void MultiviewWindow::arrange()
+{
+	const int n = (int)tiles.size();
+	if (!n)
+		return;
+	// The column count that gives the largest 16:9 pictures, keeping enough
+	// width for the controls.
+	constexpr int kMinTileWidth = 370, kControlsHeight = 48;
+	int best = 1;
+	double best_width = 0.0;
+	for (int c = 1; c <= n; ++c) {
+		const int rows = (n + c - 1) / c;
+		const double w = (double)width() / c;
+		const double h = (double)(height() - 50) / rows - kControlsHeight;
+		if (c > 1 && w < kMinTileWidth)
+			break;
+		const double picture = std::min(w, h * 16.0 / 9.0);
+		if (picture > best_width) {
+			best_width = picture;
+			best = c;
+		}
+	}
+	if (best == columns_)
+		return;
+	for (auto &t : tiles)
+		grid_->removeWidget(t.frame);
+	for (int i = 0; i < std::max(grid_->columnCount(), n); ++i)
+		grid_->setColumnStretch(i, i < best ? 1 : 0);
+	for (int i = 0; i < std::max(grid_->rowCount(), n); ++i)
+		grid_->setRowStretch(i, i < (n + best - 1) / best ? 1 : 0);
+	for (int i = 0; i < n; ++i)
+		grid_->addWidget(tiles[(size_t)i].frame, i / best, i % best);
+	columns_ = best;
+}
+
+void MultiviewWindow::resizeEvent(QResizeEvent *e)
+{
+	QWidget::resizeEvent(e);
+	arrange();
+}
+
+void MultiviewWindow::changeEvent(QEvent *e)
+{
+	if (e->type() == QEvent::WindowStateChange) {
+		full_btn_->setText(isFullScreen() ? "Salir de pantalla completa" : "Pantalla completa");
+		for (auto &t : tiles)
+			t.preview->set_rendering(!isMinimized());
+	}
+	QWidget::changeEvent(e);
+}
+
+// =============================================================================
 // dock
 // =============================================================================
 
 MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 {
 	settings_ = DockSettings::load();
+	keep_audio::set_enabled(settings_.keep_audio);
 
 	start_all_btn_ = new QPushButton;
 	start_all_btn_->setIcon(glyph(Glyph::Record, kRed));
@@ -523,10 +875,16 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	settings_btn_->setIcon(glyph(Glyph::Settings, palette().color(QPalette::ButtonText)));
 	connect(settings_btn_, &QToolButton::clicked, this, &MultiSceneRecordDock::on_settings);
 
+	multiview_btn_ = icon_button(QString::fromUtf8("Vista múltiple"));
+	multiview_btn_->setObjectName("msrOpenMultiview");
+	multiview_btn_->setIcon(glyph(Glyph::Multiview, palette().color(QPalette::ButtonText)));
+	connect(multiview_btn_, &QToolButton::clicked, this, &MultiSceneRecordDock::open_multiview);
+
 	auto *top = new QHBoxLayout;
 	top->addWidget(start_all_btn_, 1);
 	top->addWidget(stop_all_btn_, 1);
 	top->addWidget(add_btn_);
+	top->addWidget(multiview_btn_);
 	top->addWidget(settings_btn_);
 
 	auto *content = new QWidget;
@@ -565,6 +923,7 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	tick_timer_->setInterval(1000);
 	connect(tick_timer_, &QTimer::timeout, this, [this]() {
 		SlotManager::instance().sync_linked_sizes();
+		keep_audio::sync();
 		refresh();
 	});
 	tick_timer_->start();
@@ -572,17 +931,18 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	refresh();
 }
 
-void MultiSceneRecordDock::stop_timer()
+void MultiSceneRecordDock::shutdown_ui()
 {
 	if (selection_timer_)
 		selection_timer_->stop();
 	if (tick_timer_)
 		tick_timer_->stop();
+	delete multiview_.data();
 }
 
 MultiSceneRecordDock::~MultiSceneRecordDock()
 {
-	stop_timer();
+	shutdown_ui();
 }
 
 SlotRow *MultiSceneRecordDock::make_row(const std::string &id)
@@ -625,8 +985,50 @@ SlotRow *MultiSceneRecordDock::row_for(const std::string &id) const
 	return nullptr;
 }
 
+SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
+{
+	SlotTile t;
+	t.frame = new QFrame;
+	t.frame->setObjectName("msrTile");
+	t.preview = new ScenePreview;
+	t.row = make_row(id);
+	auto *lay = new QVBoxLayout(t.frame);
+	lay->setContentsMargins(3, 3, 3, 0);
+	lay->setSpacing(0);
+	lay->addWidget(t.preview, 1);
+	lay->addWidget(t.row);
+	connect(t.preview, &ScenePreview::clicked, this, [this, id]() {
+		select_row(id);
+		select_on_canvas(id);
+	});
+	return t;
+}
+
+void MultiSceneRecordDock::open_multiview()
+{
+	if (!multiview_) {
+		multiview_ = new MultiviewWindow;
+		connect(multiview_->start_all_btn, &QPushButton::clicked, this, &MultiSceneRecordDock::on_start_all);
+		connect(multiview_->stop_all_btn, &QPushButton::clicked, this, &MultiSceneRecordDock::on_stop_all);
+		multiview_->set_tiles({});
+		refresh();
+	}
+	if (multiview_->isMinimized())
+		multiview_->setWindowState(multiview_->windowState() & ~Qt::WindowMinimized);
+	multiview_->show();
+	multiview_->raise();
+	multiview_->activateWindow();
+}
+
+QWidget *MultiSceneRecordDock::popup_parent()
+{
+	return multiview_ && multiview_->isActiveWindow() ? static_cast<QWidget *>(multiview_.data()) : this;
+}
+
 void MultiSceneRecordDock::rebuild_rows()
 {
+	if (multiview_)
+		multiview_->set_tiles({});
 	// deleteLater: this can run from inside one of a row's own signals.
 	for (auto *r : rows_) {
 		r->hide();
@@ -655,10 +1057,16 @@ void MultiSceneRecordDock::refresh()
 		empty_label_->setVisible(items.empty());
 	}
 
+	if (multiview_ && multiview_->tiles.size() != items.size()) {
+		std::vector<SlotTile> tiles;
+		for (auto &s : items)
+			tiles.push_back(make_tile(s->config().id));
+		multiview_->set_tiles(std::move(tiles));
+	}
+
 	int startable = 0, running_count = 0, paused_count = 0;
 	for (size_t i = 0; i < items.size(); ++i) {
 		SceneSlot &s = *items[i];
-		SlotRow *r = rows_[i];
 		const SceneSlot::Config c = s.config();
 		const SceneSlot::Config vc = video_config(c);
 		const bool running = s.is_running();
@@ -685,7 +1093,6 @@ void MultiSceneRecordDock::refresh()
 		sub << (linked.isEmpty() ? name : linked);
 		if (!tracks.isEmpty())
 			sub << tracks;
-		r->set_texts(scene.isEmpty() ? name : scene, sub.join(QString::fromUtf8(" \xc2\xb7 ")));
 
 		QString tip =
 			QString::fromUtf8(
@@ -700,26 +1107,43 @@ void MultiSceneRecordDock::refresh()
 				       .arg(qRound(st.kbps));
 		if (st.encoder_fallback)
 			tip += QString::fromUtf8("\nEl encoder elegido no está disponible: se usa x264");
-		r->setToolTip(tip);
 
-		r->set_look(c.id == selected_id_, running, running && st.paused, c.enabled, cooling_down(c.id));
 		const bool horizontal = vc.width >= vc.height;
-		const QColor on = palette().color(QPalette::ButtonText);
-		const QColor off(110, 110, 110);
-		if (r->property("horizontal") != QVariant(horizontal)) {
-			r->setProperty("horizontal", horizontal);
-			r->horizontal_btn->setIcon(glyph(Glyph::Horizontal, horizontal ? on : off));
-			r->vertical_btn->setIcon(glyph(Glyph::Vertical, horizontal ? off : on));
+		std::vector<SlotRow *> views = {rows_[i]};
+		if (multiview_) {
+			SlotTile &t = multiview_->tiles[i];
+			views.push_back(t.row);
+			// A slot that borrows an encoder records its owner's picture.
+			t.preview->set_target(vc.scene_name, vc.width, vc.height);
+			const int look = running ? (st.paused ? 3 : 2) : c.id == selected_id_ ? 1 : 0;
+			if (look != t.look) {
+				t.look = look;
+				const char *border[] = {"rgb(60,60,60)", "rgb(90,140,255)", "rgb(232,72,72)",
+							"rgb(230,160,50)"};
+				t.frame->setStyleSheet(QString("#msrTile{border:3px solid %1;}").arg(border[look]));
+			}
 		}
-		r->size_btn->setText(size);
-		// A slot already paused keeps the button, so it can be resumed.
-		r->pause_btn->setVisible(settings_.allow_pause || (running && st.paused));
-		r->configure_action->setEnabled(!running);
-		r->replay_action->setVisible(c.replay_enabled);
-		r->replay_action->setEnabled(running && !st.paused);
-		r->enable_action->setText(c.enabled ? "Desactivar slot" : "Activar slot");
-		r->enable_action->setEnabled(!running);
-		r->remove_action->setEnabled(!running);
+		for (SlotRow *r : views) {
+			r->set_texts(scene.isEmpty() ? name : scene, sub.join(QString::fromUtf8(" \xc2\xb7 ")));
+			r->setToolTip(tip);
+			r->set_look(c.id == selected_id_, running, running && st.paused, c.enabled, cooling_down(c.id));
+			const QColor on = palette().color(QPalette::ButtonText);
+			const QColor off(110, 110, 110);
+			if (r->property("horizontal") != QVariant(horizontal)) {
+				r->setProperty("horizontal", horizontal);
+				r->horizontal_btn->setIcon(glyph(Glyph::Horizontal, horizontal ? on : off));
+				r->vertical_btn->setIcon(glyph(Glyph::Vertical, horizontal ? off : on));
+			}
+			r->size_btn->setText(size);
+			// A slot already paused keeps the button, so it can be resumed.
+			r->pause_btn->setVisible(settings_.allow_pause || (running && st.paused));
+			r->configure_action->setEnabled(!running);
+			r->replay_action->setVisible(c.replay_enabled);
+			r->replay_action->setEnabled(running && !st.paused);
+			r->enable_action->setText(c.enabled ? "Desactivar slot" : "Activar slot");
+			r->enable_action->setEnabled(!running);
+			r->remove_action->setEnabled(!running);
+		}
 	}
 
 	start_all_btn_->setText(running_count ? QString::fromUtf8("Grabar los demás (%1)").arg(startable)
@@ -731,6 +1155,13 @@ void MultiSceneRecordDock::refresh()
 		!running_count ? QString("Listo para grabar")
 		: paused_count ? QString("%1 grabando, %2 en pausa").arg(running_count - paused_count).arg(paused_count)
 			       : QString("%1 grabando").arg(running_count));
+	if (multiview_) {
+		multiview_->start_all_btn->setText(start_all_btn_->text());
+		multiview_->start_all_btn->setEnabled(startable > 0);
+		multiview_->stop_all_btn->setText(stop_all_btn_->text());
+		multiview_->stop_all_btn->setEnabled(running_count > 0);
+		multiview_->status->setText(status_label_->text());
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -741,7 +1172,7 @@ void MultiSceneRecordDock::on_add()
 {
 	SceneSlot::Config c;
 	c.name = "Slot " + std::to_string(SlotManager::instance().slot_count() + 1);
-	SlotEditor dlg(this, c);
+	SlotEditor dlg(popup_parent(), c);
 	if (dlg.exec() == QDialog::Accepted) {
 		SlotManager::instance().add_slot(dlg.result());
 		refresh();
@@ -750,9 +1181,10 @@ void MultiSceneRecordDock::on_add()
 
 void MultiSceneRecordDock::on_settings()
 {
-	if (!edit_settings(this, settings_))
+	if (!edit_settings(popup_parent(), settings_))
 		return;
 	settings_.save();
+	keep_audio::set_enabled(settings_.keep_audio);
 	rebuild_rows(); // the size menus are built with the rows
 	refresh();
 }
@@ -767,7 +1199,7 @@ void MultiSceneRecordDock::on_start_all()
 			failed << QString::fromStdString(s->config().scene_name);
 	refresh();
 	if (!failed.isEmpty())
-		QMessageBox::warning(this, "No se pudo grabar",
+		QMessageBox::warning(popup_parent(), "No se pudo grabar",
 				     QString::fromUtf8("No empezaron estas escenas:\n\n%1\n\n"
 						       "Revisá en Configurar que la carpeta de salida exista.")
 					     .arg(failed.join("\n")));
@@ -782,7 +1214,7 @@ void MultiSceneRecordDock::on_stop_all()
 	// Recordings here start and end at different times, so a stray click
 	// must not cut all of them.
 	if (running.size() > 1 &&
-	    QMessageBox::question(this, "Detener todo",
+	    QMessageBox::question(popup_parent(), "Detener todo",
 				  QString::fromUtf8("¿Detener las %1 grabaciones?").arg(running.size())) !=
 		    QMessageBox::Yes)
 		return;
@@ -812,7 +1244,14 @@ void MultiSceneRecordDock::start_cooldown(const std::string &key)
 void MultiSceneRecordDock::show_stopping(const std::string &id)
 {
 	// Stopping blocks the UI until the file is closed: paint this first.
-	if (auto *r = row_for(id)) {
+	std::vector<SlotRow *> views = {row_for(id)};
+	if (multiview_)
+		for (auto &t : multiview_->tiles)
+			if (t.row->slot_id == id)
+				views.push_back(t.row);
+	for (auto *r : views) {
+		if (!r)
+			continue;
 		r->set_texts(r->title_text(), "Deteniendo...");
 		r->repaint();
 	}
@@ -831,10 +1270,10 @@ void MultiSceneRecordDock::on_record(const std::string &id)
 		s->stop();
 		start_cooldown(id);
 	} else if (!s->config().enabled) {
-		QMessageBox::information(this, "Slot desactivado",
+		QMessageBox::information(popup_parent(), "Slot desactivado",
 					 QString::fromUtf8("Activalo desde el menú de opciones de la fila."));
 	} else if (!s->start()) {
-		QMessageBox::warning(this, "No se pudo grabar",
+		QMessageBox::warning(popup_parent(), "No se pudo grabar",
 				     QString::fromUtf8("Revisá en Configurar que la escena y la carpeta de "
 						       "salida existan. El detalle está en el registro de OBS."));
 	} else {
@@ -857,13 +1296,13 @@ void MultiSceneRecordDock::on_pause(const std::string &id)
 		start_cooldown(key);
 		break;
 	case SlotManager::PauseResult::SharedEncoder:
-		QMessageBox::information(this, "No se puede pausar",
+		QMessageBox::information(popup_parent(), "No se puede pausar",
 					 QString::fromUtf8("Este slot comparte encoder con otro que está grabando: "
 							   "se pausarían los dos. Elegí un encoder propio en "
 							   "Configurar para poder pausarlo por separado."));
 		break;
 	case SlotManager::PauseResult::Unavailable:
-		QMessageBox::information(this, "No se puede pausar",
+		QMessageBox::information(popup_parent(), "No se puede pausar",
 					 QString::fromUtf8("Este slot no tiene una grabación continua en curso."));
 		break;
 	}
@@ -878,17 +1317,17 @@ void MultiSceneRecordDock::on_configure(const std::string &id)
 		return;
 	if (s->is_running()) {
 		// Saving the editor restarts the slot, which would split the file.
-		QMessageBox::information(this, "Slot en uso",
+		QMessageBox::information(popup_parent(), "Slot en uso",
 					 QString::fromUtf8("Detené la grabación para configurarlo."));
 		return;
 	}
-	SlotEditor dlg(this, s->config());
+	SlotEditor dlg(popup_parent(), s->config());
 	if (dlg.exec() == QDialog::Accepted) {
 		// The slot list can be rebuilt while the dialog is open; the manager
 		// re-resolves the id and refuses when it is gone.
 		if (!SlotManager::instance().update_slot_by_id(id, dlg.result()))
 			QMessageBox::warning(
-				this, "Los slots cambiaron",
+				popup_parent(), "Los slots cambiaron",
 				QString::fromUtf8("No se aplicaron los cambios porque el slot ya no existe."));
 		refresh();
 	}
@@ -907,7 +1346,7 @@ void MultiSceneRecordDock::on_remove(const std::string &id)
 	auto s = find_slot(id);
 	if (!s || s->is_running())
 		return;
-	if (QMessageBox::question(this, "Eliminar slot",
+	if (QMessageBox::question(popup_parent(), "Eliminar slot",
 				  QString::fromUtf8("¿Eliminar \"%1\"? Los videos ya grabados no se borran.")
 					  .arg(QString::fromStdString(s->config().name))) != QMessageBox::Yes)
 		return;
@@ -934,16 +1373,16 @@ void MultiSceneRecordDock::apply_size(const std::string &id, uint32_t width, uin
 	select_row(id);
 	switch (SlotManager::instance().apply_size_preset(id, width, height)) {
 	case SlotManager::SizePresetResult::Recording:
-		QMessageBox::information(this, "Escena en uso",
+		QMessageBox::information(popup_parent(), "Escena en uso",
 					 QString::fromUtf8("Detené la grabación antes de cambiar la medida."));
 		break;
 	case SlotManager::SizePresetResult::NotFound:
-		QMessageBox::warning(this, "Fuente no encontrada",
+		QMessageBox::warning(popup_parent(), "Fuente no encontrada",
 				     QString::fromUtf8("La fuente enlazada no está en la escena de este slot, o ahora "
 						       "no tiene imagen. Revisala en Configurar."));
 		break;
 	case SlotManager::SizePresetResult::NotResizable:
-		QMessageBox::information(this, "Medida enlazada",
+		QMessageBox::information(popup_parent(), "Medida enlazada",
 					 QString::fromUtf8(
 						 "Este slot copia el tamaño del lienzo o de una fuente que el "
 						 "plugin no puede cambiar, como una ventana.\n\nPara usar estas "

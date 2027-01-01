@@ -222,3 +222,30 @@ private:
 	obs_data_array_t *pending_hk_start_selected_ = nullptr;
 	obs_data_array_t *pending_hk_stop_selected_ = nullptr;
 };
+
+// --- audio of off-air scenes -------------------------------------------------
+
+// OBS only mixes sources that are on air (program scene and global devices).
+// When enabled, an invisible source on a spare output channel keeps the audio
+// sources of every slot's scene active and mixes the ones that are off air.
+// UI thread only.
+namespace keep_audio {
+
+void register_source(); // once, from obs_module_load
+void set_enabled(bool enabled);
+void sync(); // cheap; call periodically and after slot changes
+
+// Drops every source reference. Required while a scene collection is being
+// replaced and before OBS shuts down.
+void suspend();
+void resume();
+
+// Sources that would be heard in the video of a slot whose scene does not
+// contain them, because they are sent to that slot's tracks.
+struct Leak {
+	std::string source;
+	std::vector<std::string> scenes;
+};
+std::vector<Leak> find_leaks();
+
+} // namespace keep_audio

@@ -61,6 +61,23 @@ static void create_dock()
 // on module unload. A lambda has no stable address to unregister.
 static void dock_event_cb(enum obs_frontend_event event, void *)
 {
+	// CLEANUP also comes at exit, before EXIT and before OBS checks that every
+	// source was released.
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING ||
+	    event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
+		keep_audio::suspend();
+		return;
+	}
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+		keep_audio::resume();
+		return;
+	}
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		keep_audio::suspend();
+		if (g_dock)
+			g_dock->shutdown_ui();
+		return;
+	}
 	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
 	// Fallback in case the main window was not available at module load.
@@ -68,11 +85,13 @@ static void dock_event_cb(enum obs_frontend_event event, void *)
 	// The dock was built before the slots were loaded: repaint it now.
 	if (g_dock)
 		g_dock->refresh();
+	keep_audio::resume();
 }
 
 bool obs_module_load(void)
 {
 	blog(LOG_INFO, "[multi-scene-rec] loading v%s", PLUGIN_VERSION);
+	keep_audio::register_source();
 	SlotManager::instance().init();
 
 	// Create the dock now so OBS can restore its saved position and visibility.
