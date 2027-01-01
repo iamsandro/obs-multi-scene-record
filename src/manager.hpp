@@ -261,4 +261,8 @@ void toggle(const std::string &slot_id, bool keep_others);
 void sync(); // follows sources added to or removed from the scenes
 void stop_all();
 
+// The source whose volume stands for the slot: the linked one if it has
+// audio, else the first with audio. Returned with a reference; null if none.
+obs_source_t *main_source(const SceneSlot::Config &cfg);
+
 } // namespace slot_monitor

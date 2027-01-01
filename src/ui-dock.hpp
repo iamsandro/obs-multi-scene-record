@@ -1,7 +1,10 @@
 #pragma once
 
+#include "slot.hpp"
+
 #include <obs.h>
 
+#include <QByteArray>
 #include <QFrame>
 #include <QPointer>
 #include <QString>
@@ -18,6 +21,7 @@ class QAction;
 class QGridLayout;
 class QLabel;
 class QPushButton;
+class QSlider;
 class QTimer;
 class QToolButton;
 class QVBoxLayout;
@@ -122,31 +126,36 @@ private:
 	uint32_t height_ = 0;
 };
 
-// Audio of a slot as it reaches its recording: the level of the slot's own
-// tracks in OBS's mix, and a button to listen to the scene.
+// Volume of a slot's scene, with an icon that is green only while audio is
+// really being recorded: it reads the slot's own tracks in OBS's mix.
 class AudioStrip : public QWidget {
 	Q_OBJECT
 public:
 	explicit AudioStrip(QWidget *parent = nullptr);
+	~AudioStrip();
 
-	void set_state(const QString &tracks_text, bool recording, bool paused, bool listening);
+	void set_state(const SceneSlot::Config &cfg, const QString &tracks_text, bool recording, bool listening);
 	void push_peak(float peak); // linear, about every 50 ms
-	bool has_signal() const { return silent_ticks_ < kSilentTicks; }
+	void set_expanded(bool expanded);
 
 	QToolButton *listen_btn = nullptr;
+	QToolButton *expand_btn = nullptr;
 	uint32_t tracks = 0;
-
-protected:
-	void paintEvent(QPaintEvent *e) override;
 
 private:
 	static constexpr int kSilentTicks = 40; // 2 s
-	void update_tip();
-	QString tracks_text_;
-	bool recording_ = false;
-	bool paused_ = false;
+	void update_icon();
+	void show_volume();
+	void set_volume(int position);
+
+	QLabel *icon_ = nullptr;
+	QSlider *volume_ = nullptr;
+	QLabel *tracks_label_ = nullptr;
+	obs_fader_t *fader_ = nullptr; // same scale as OBS's mixer
+	SceneSlot::Config cfg_;
+	bool recording_ = false; // and not paused
 	int listening_ = -1;
-	float level_db_ = -100.0f;
+	int icon_state_ = -1;
 	int silent_ticks_ = kSilentTicks;
 };
 
@@ -189,6 +198,13 @@ public:
 	void set_tiles(std::vector<SlotTile> tiles); // takes ownership of the frames
 	void toggle_full_screen();
 
+	// Shows a single slot over the whole screen, or goes back to all of
+	// them. There, a click on the picture hides or shows its controls.
+	void toggle_solo(const std::string &slot_id);
+	bool is_solo(const std::string &slot_id) const { return solo_id_ == slot_id; }
+	void picture_clicked();
+	void picture_double_clicked();
+
 	// Makes another top-level window belong to this one: it stays above it
 	// and is closed with it.
 	void adopt(QWidget *window);
@@ -206,6 +222,14 @@ protected:
 private:
 	void arrange();
 	void close_adopted();
+	void leave_solo();
+	void show_controls(bool visible);
+	void update_rendering();
+	std::string solo_id_;
+	bool full_before_solo_ = false;
+	QByteArray geometry_before_solo_;
+	QTimer *click_timer_ = nullptr;
+	QWidget *top_ = nullptr;
 	void update_levels();
 	TrackMeter meter_;
 	QTimer *level_timer_ = nullptr;

@@ -47,6 +47,11 @@
 #include <QGridLayout>
 #include <QPlatformSurfaceEvent>
 #include <QShortcut>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QStyle>
+#include <QStyleOptionSlider>
+#include <QWheelEvent>
 #include <QWindow>
 #include <QVBoxLayout>
 
@@ -61,7 +66,20 @@ const std::vector<SlotSize> kBuiltinSizes = {{1920, 1080}, {810, 1080}, {720, 96
 const QColor kRed(232, 72, 72);
 const QColor kAmber(230, 160, 50);
 
-enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview, Interact, Headphones };
+enum class Glyph {
+	Record,
+	Stop,
+	Pause,
+	Resume,
+	Horizontal,
+	Vertical,
+	Settings,
+	Multiview,
+	Interact,
+	Headphones,
+	Expand,
+	Collapse
+};
 
 // Painted rather than taken from a font or theme, so the icons look the same
 // with every OBS theme and system font.
@@ -87,6 +105,23 @@ QIcon glyph(Glyph g, const QColor &color)
 	case Glyph::Resume: {
 		const QPoint tri[] = {{14, 9}, {39, 24}, {14, 39}};
 		p.drawPolygon(tri, 3);
+		break;
+	}
+	case Glyph::Expand:     // corners pointing out
+	case Glyph::Collapse: { // corners pointing in
+		p.setBrush(Qt::NoBrush);
+		p.setPen(QPen(color, 4));
+		for (const int x : {8, 40})
+			for (const int y : {8, 40}) {
+				const int dx = x < 24 ? 1 : -1, dy = y < 24 ? 1 : -1;
+				if (g == Glyph::Expand) {
+					p.drawLine(x, y, x + 10 * dx, y);
+					p.drawLine(x, y, x, y + 10 * dy);
+				} else {
+					p.drawLine(x, y + 10 * dy, x + 10 * dx, y + 10 * dy);
+					p.drawLine(x + 10 * dx, y, x + 10 * dx, y + 10 * dy);
+				}
+			}
 		break;
 	}
 	case Glyph::Headphones:
@@ -784,22 +819,99 @@ void ScenePreview::mouseDoubleClickEvent(QMouseEvent *e)
 const QColor kGreen(80, 190, 100);
 const QColor kSilent(130, 130, 130);
 
+namespace {
+
+// Goes straight to the clicked point, and leaves the wheel alone so that
+// scrolling over the window never changes a volume.
+class VolumeSlider : public QSlider {
+public:
+	VolumeSlider() : QSlider(Qt::Horizontal) {}
+
+protected:
+	void wheelEvent(QWheelEvent *e) override { e->ignore(); }
+	void mousePressEvent(QMouseEvent *e) override
+	{
+		if (e->button() == Qt::LeftButton) {
+			QStyleOptionSlider opt;
+			initStyleOption(&opt);
+			const QRect handle =
+				style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
+			if (!handle.contains(e->pos())) {
+				const int span = std::max(width() - handle.width(), 1);
+				setValue(QStyle::sliderValueFromPosition(minimum(), maximum(),
+									 e->pos().x() - handle.width() / 2, span));
+			}
+		}
+		QSlider::mousePressEvent(e);
+	}
+};
+
+QPixmap speaker(bool recording_audio)
+{
+	const QColor color = recording_audio ? kGreen : kSilent;
+	QPixmap pm(64, 48);
+	pm.fill(Qt::transparent);
+	QPainter p(&pm);
+	p.setRenderHint(QPainter::Antialiasing);
+	const QPoint body[] = {{8, 18}, {16, 18}, {28, 8}, {28, 40}, {16, 30}, {8, 30}};
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	p.drawPolygon(body, 6);
+	p.setBrush(Qt::NoBrush);
+	p.setPen(QPen(color, 4));
+	if (recording_audio) {
+		p.drawArc(24, 16, 16, 16, -60 * 16, 120 * 16);
+		p.drawArc(22, 8, 30, 32, -60 * 16, 120 * 16);
+	} else {
+		p.drawLine(36, 16, 50, 32);
+		p.drawLine(50, 16, 36, 32);
+	}
+	pm.setDevicePixelRatio(2.0);
+	return pm;
+}
+
+} // namespace
+
 AudioStrip::AudioStrip(QWidget *parent) : QWidget(parent)
 {
 	setFixedHeight(28);
+	fader_ = obs_fader_create(OBS_FADER_LOG);
+	icon_ = new QLabel;
+	icon_->setFixedSize(32, 24);
+	volume_ = new VolumeSlider;
+	volume_->setRange(0, 1000);
+	volume_->setMinimumWidth(60);
+	volume_->setAccessibleName("Volumen");
+	connect(volume_, &QSlider::valueChanged, this, &AudioStrip::set_volume);
+	tracks_label_ = new QLabel;
+	tracks_label_->setStyleSheet("color:rgb(170,170,170);");
 	listen_btn = icon_button("Escuchar esta escena");
 	listen_btn->setFixedSize(28, 24);
+	expand_btn = icon_button("");
+	expand_btn->setFixedSize(28, 24);
+	set_expanded(false);
+
 	auto *lay = new QHBoxLayout(this);
-	lay->setContentsMargins(0, 2, 4, 2);
-	lay->addStretch();
+	lay->setContentsMargins(4, 2, 4, 2);
+	lay->addWidget(icon_);
+	lay->addWidget(volume_, 1);
+	lay->addWidget(tracks_label_);
 	lay->addWidget(listen_btn);
+	lay->addWidget(expand_btn);
+	update_icon();
 }
 
-void AudioStrip::set_state(const QString &tracks_text, bool recording, bool paused, bool listening)
+AudioStrip::~AudioStrip()
 {
-	tracks_text_ = tracks_text;
+	obs_fader_destroy(fader_);
+}
+
+void AudioStrip::set_state(const SceneSlot::Config &cfg, const QString &tracks_text, bool recording, bool listening)
+{
+	cfg_ = cfg;
+	tracks = cfg.audio_tracks;
 	recording_ = recording;
-	paused_ = paused;
+	tracks_label_->setText(tracks_text.isEmpty() ? QString("Sin pista") : tracks_text);
 	if (listening_ != (int)listening) {
 		listening_ = listening;
 		listen_btn->setIcon(
@@ -808,89 +920,73 @@ void AudioStrip::set_state(const QString &tracks_text, bool recording, bool paus
 		listen_btn->setAccessibleName(tip);
 		listen_btn->setToolTip(tip + QString::fromUtf8("\nCtrl + clic: sumar o quitar sin cambiar las demás"));
 	}
-	update_tip();
-	update();
+	show_volume();
+	update_icon();
 }
 
-void AudioStrip::update_tip()
+void AudioStrip::set_expanded(bool expanded)
 {
-	if (!tracks)
-		setToolTip(QString::fromUtf8("Este slot no tiene ninguna pista de audio elegida"));
-	else if (has_signal())
-		setToolTip(QString::fromUtf8(recording_ && !paused_ ? "Se está grabando el audio de: %1"
-								    : "Llega audio a: %1")
-				   .arg(tracks_text_));
-	else
-		setToolTip(QString::fromUtf8("No llega audio a: %1. Si la escena no está al aire, activá en Ajustes "
-					     "el audio de todas las escenas.")
-				   .arg(tracks_text_));
+	const QString tip = expanded ? QString::fromUtf8("Volver a la vista múltiple (Esc)")
+				     : QString("Ver esta escena en pantalla completa");
+	expand_btn->setIcon(glyph(expanded ? Glyph::Collapse : Glyph::Expand, palette().color(QPalette::ButtonText)));
+	expand_btn->setToolTip(tip);
+	expand_btn->setAccessibleName(tip);
+}
+
+void AudioStrip::show_volume()
+{
+	obs_source_t *src = slot_monitor::main_source(cfg_);
+	volume_->setEnabled(src != nullptr);
+	if (!src) {
+		volume_->setToolTip("Esta escena no tiene fuentes con audio");
+		return;
+	}
+	const float mul = obs_source_get_volume(src);
+	if (!volume_->isSliderDown()) {
+		obs_fader_set_mul(fader_, mul);
+		const QSignalBlocker block(volume_);
+		volume_->setValue(qRound(obs_fader_get_deflection(fader_) * 1000.0f));
+	}
+	const char *name = obs_source_get_name(src);
+	QString tip = QString("Volumen de %1: %2")
+			      .arg(QString::fromUtf8(name ? name : ""),
+				   mul > 0.0f ? QString("%1 dB").arg(20.0 * std::log10((double)mul), 0, 'f', 1)
+					      : QString("sin sonido"));
+	if (obs_source_muted(src))
+		tip += "\nSilenciado en el mezclador de OBS";
+	volume_->setToolTip(tip);
+	obs_source_release(src);
+}
+
+void AudioStrip::set_volume(int position)
+{
+	if (obs_source_t *src = slot_monitor::main_source(cfg_)) {
+		obs_fader_set_deflection(fader_, (float)position / 1000.0f);
+		obs_source_set_volume(src, obs_fader_get_mul(fader_));
+		obs_source_release(src);
+	}
+	show_volume();
+}
+
+void AudioStrip::update_icon()
+{
+	const bool audio = tracks && silent_ticks_ < kSilentTicks;
+	const int state = (audio ? 1 : 0) | (recording_ ? 2 : 0);
+	if (state == icon_state_)
+		return;
+	icon_state_ = state;
+	icon_->setPixmap(speaker(audio && recording_));
+	icon_->setToolTip(recording_ ? (audio ? QString::fromUtf8("Se está grabando con audio")
+					      : QString::fromUtf8("Se está grabando sin audio"))
+				     : (audio ? QString::fromUtf8("No está grabando. Hay audio listo para grabar")
+					      : QString::fromUtf8("No está grabando. Ahora no hay audio")));
 }
 
 void AudioStrip::push_peak(float peak)
 {
-	const float db = peak > 0.00001f ? 20.0f * std::log10(peak) : -100.0f;
-	const bool had = has_signal();
 	// Quiet hiss below -60 dB counts as silence.
-	silent_ticks_ = db > -60.0f ? 0 : std::min(silent_ticks_ + 1, kSilentTicks);
-	const float next = std::max(db, level_db_ - 1.5f); // fast rise, smooth fall
-	if (had != has_signal())
-		update_tip();
-	else if (next == level_db_ || (next < -60.0f && level_db_ < -60.0f)) {
-		level_db_ = next;
-		return;
-	}
-	level_db_ = next;
-	update();
-}
-
-void AudioStrip::paintEvent(QPaintEvent *)
-{
-	QPainter p(this);
-	p.setRenderHint(QPainter::Antialiasing);
-	const bool signal = tracks && has_signal();
-	const bool warn = recording_ && !paused_ && !signal;
-	const QColor color = signal ? kGreen : warn ? kAmber : kSilent;
-	const int mid = height() / 2;
-
-	// Speaker: waves with audio, a cross without.
-	const QPoint speaker[] = {{5, mid - 3}, {9, mid - 3}, {14, mid - 8}, {14, mid + 8}, {9, mid + 3}, {5, mid + 3}};
-	p.setPen(Qt::NoPen);
-	p.setBrush(color);
-	p.drawPolygon(speaker, 6);
-	p.setBrush(Qt::NoBrush);
-	p.setPen(QPen(color, 2));
-	if (signal) {
-		p.drawArc(12, mid - 4, 8, 8, -60 * 16, 120 * 16);
-		p.drawArc(11, mid - 8, 15, 16, -60 * 16, 120 * 16);
-	} else {
-		p.drawLine(18, mid - 4, 25, mid + 4);
-		p.drawLine(25, mid - 4, 18, mid + 4);
-	}
-
-	QString text = tracks ? tracks_text_ : QString("Sin pista");
-	if (tracks && !signal)
-		text += ": sin audio";
-	p.setPen(warn ? kAmber : QColor(170, 170, 170));
-	const int right = listen_btn->x() - 8;
-	const int text_width = std::min(fontMetrics().horizontalAdvance(text), std::max(right - 90, 0));
-	p.drawText(QRect(right - text_width, 0, text_width, height()), Qt::AlignVCenter | Qt::AlignRight,
-		   fontMetrics().elidedText(text, Qt::ElideRight, text_width));
-
-	// Level bar from -60 to 0 dB, with OBS's own colour limits.
-	const QRectF bar(32, mid - 3, std::max(right - text_width - 42, 0), 6);
-	p.setPen(Qt::NoPen);
-	p.setBrush(QColor(70, 70, 70));
-	p.drawRect(bar);
-	auto part = [&](float from, float to, const QColor &c) {
-		const float top = std::min(level_db_, to);
-		if (top <= from)
-			return;
-		const double x = bar.left() + bar.width() * (from + 60.0) / 60.0;
-		p.fillRect(QRectF(x, bar.top(), bar.width() * (top - from) / 60.0, bar.height()), c);
-	};
-	part(-60.0f, -20.0f, kGreen);
-	part(-20.0f, -9.0f, kAmber);
-	part(-9.0f, 0.0f, kRed);
+	silent_ticks_ = peak > 0.001f ? 0 : std::min(silent_ticks_ + 1, kSilentTicks);
+	update_icon();
 }
 
 void TrackMeter::on_audio(void *param, size_t track, struct audio_data *data)
@@ -969,11 +1065,24 @@ MultiviewWindow::MultiviewWindow()
 	connect(new QShortcut(QKeySequence(Qt::Key_F11), this), &QShortcut::activated, this,
 		&MultiviewWindow::toggle_full_screen);
 	connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this, [this]() {
-		if (isFullScreen())
+		if (!solo_id_.empty())
+			leave_solo();
+		else if (isFullScreen())
 			toggle_full_screen();
 	});
 
-	auto *top = new QHBoxLayout;
+	// Waits to see whether a click is the first half of a double click.
+	click_timer_ = new QTimer(this);
+	click_timer_->setSingleShot(true);
+	connect(click_timer_, &QTimer::timeout, this, [this]() {
+		for (auto &t : tiles)
+			if (is_solo(t.row->slot_id))
+				show_controls(t.row->isHidden());
+	});
+
+	top_ = new QWidget;
+	auto *top = new QHBoxLayout(top_);
+	top->setContentsMargins(0, 0, 0, 0);
 	top->addWidget(start_all_btn);
 	top->addWidget(stop_all_btn);
 	top->addWidget(status);
@@ -989,7 +1098,7 @@ MultiviewWindow::MultiviewWindow()
 
 	auto *lay = new QVBoxLayout(this);
 	lay->setContentsMargins(6, 6, 6, 6);
-	lay->addLayout(top);
+	lay->addWidget(top_);
 	lay->addWidget(empty_, 1);
 	lay->addWidget(area_, 1);
 
@@ -1038,7 +1147,8 @@ MultiviewWindow::~MultiviewWindow()
 {
 	slot_monitor::stop_all(); // its only controls go away with this window
 	close_adopted();
-	QSettings("OBS Studio", "multi-scene-record").setValue("multiview/geometry", saveGeometry());
+	QSettings("OBS Studio", "multi-scene-record")
+		.setValue("multiview/geometry", solo_id_.empty() ? saveGeometry() : geometry_before_solo_);
 }
 
 void MultiviewWindow::toggle_full_screen()
@@ -1055,10 +1165,70 @@ void MultiviewWindow::set_tiles(std::vector<SlotTile> next)
 		t.frame->deleteLater();
 	}
 	tiles = std::move(next);
+	// An empty list only means that the rows are being rebuilt.
+	if (!tiles.empty() && !solo_id_.empty() &&
+	    std::none_of(tiles.begin(), tiles.end(), [this](const SlotTile &t) { return is_solo(t.row->slot_id); }))
+		leave_solo();
 	empty_->setVisible(tiles.empty());
 	area_->setVisible(!tiles.empty());
 	columns_ = 0;
 	arrange();
+}
+
+void MultiviewWindow::toggle_solo(const std::string &slot_id)
+{
+	if (is_solo(slot_id)) {
+		leave_solo();
+		return;
+	}
+	if (solo_id_.empty()) {
+		full_before_solo_ = isFullScreen();
+		geometry_before_solo_ = saveGeometry();
+	}
+	solo_id_ = slot_id;
+	columns_ = 0;
+	setWindowState(windowState() | Qt::WindowFullScreen);
+	arrange();
+}
+
+void MultiviewWindow::leave_solo()
+{
+	if (solo_id_.empty())
+		return;
+	click_timer_->stop();
+	show_controls(true);
+	solo_id_.clear();
+	columns_ = 0;
+	if (!full_before_solo_)
+		setWindowState(windowState() & ~Qt::WindowFullScreen);
+	arrange();
+}
+
+void MultiviewWindow::show_controls(bool visible)
+{
+	for (auto &t : tiles) {
+		if (!is_solo(t.row->slot_id))
+			continue;
+		t.audio->setVisible(visible);
+		t.row->setVisible(visible);
+	}
+}
+
+void MultiviewWindow::picture_clicked()
+{
+	if (!solo_id_.empty())
+		click_timer_->start(QApplication::doubleClickInterval());
+}
+
+void MultiviewWindow::picture_double_clicked()
+{
+	click_timer_->stop();
+}
+
+void MultiviewWindow::update_rendering()
+{
+	for (auto &t : tiles)
+		t.preview->set_rendering(!isMinimized() && (solo_id_.empty() || is_solo(t.row->slot_id)));
 }
 
 void MultiviewWindow::arrange()
@@ -1066,6 +1236,30 @@ void MultiviewWindow::arrange()
 	const int n = (int)tiles.size();
 	if (!n)
 		return;
+	const bool solo = !solo_id_.empty();
+	top_->setVisible(!solo);
+	if (solo && columns_ == 1)
+		return;
+	if (!columns_) {
+		for (auto &t : tiles) {
+			t.frame->setVisible(!solo || is_solo(t.row->slot_id));
+			t.audio->set_expanded(is_solo(t.row->slot_id));
+		}
+		update_rendering();
+	}
+	if (solo) {
+		for (auto &t : tiles)
+			grid_->removeWidget(t.frame);
+		for (int i = 0; i < std::max(grid_->columnCount(), n); ++i)
+			grid_->setColumnStretch(i, i == 0);
+		for (int i = 0; i < std::max(grid_->rowCount(), n); ++i)
+			grid_->setRowStretch(i, i == 0);
+		for (auto &t : tiles)
+			if (is_solo(t.row->slot_id))
+				grid_->addWidget(t.frame, 0, 0);
+		columns_ = 1;
+		return;
+	}
 	// The column count that gives the largest 16:9 pictures, keeping enough
 	// width for the controls.
 	constexpr int kMinTileWidth = 400, kControlsHeight = 76;
@@ -1106,8 +1300,7 @@ void MultiviewWindow::changeEvent(QEvent *e)
 {
 	if (e->type() == QEvent::WindowStateChange) {
 		full_btn_->setText(isFullScreen() ? "Salir de pantalla completa" : "Pantalla completa");
-		for (auto &t : tiles)
-			t.preview->set_rendering(!isMinimized());
+		update_rendering();
 	}
 	QWidget::changeEvent(e);
 }
@@ -1271,8 +1464,18 @@ SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
 	lay->addWidget(t.preview, 1);
 	lay->addWidget(t.row);
 	t.preview->setToolTip(QString::fromUtf8("Doble clic para interactuar con el navegador"));
-	connect(t.preview, &ScenePreview::double_clicked, this, [this, id]() { on_interact(id); });
+	connect(t.audio->expand_btn, &QToolButton::clicked, this, [this, id]() {
+		if (multiview_)
+			multiview_->toggle_solo(id);
+	});
+	connect(t.preview, &ScenePreview::double_clicked, this, [this, id]() {
+		if (multiview_)
+			multiview_->picture_double_clicked();
+		on_interact(id);
+	});
 	connect(t.preview, &ScenePreview::clicked, this, [this, id]() {
+		if (multiview_)
+			multiview_->picture_clicked();
 		select_row(id);
 		select_on_canvas(id);
 	});
@@ -1391,8 +1594,7 @@ void MultiSceneRecordDock::refresh()
 			views.push_back(t.row);
 			// A slot that borrows an encoder records its owner's picture.
 			t.preview->set_target(vc.scene_name, vc.width, vc.height);
-			t.audio->tracks = c.audio_tracks;
-			t.audio->set_state(tracks, running, running && st.paused, slot_monitor::is_on(c.id));
+			t.audio->set_state(c, tracks, running && !st.paused, slot_monitor::is_on(c.id));
 			const int look = running ? (st.paused ? 3 : 2) : c.id == selected_id_ ? 1 : 0;
 			if (look != t.look) {
 				t.look = look;

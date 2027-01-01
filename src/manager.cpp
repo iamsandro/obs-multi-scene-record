@@ -1486,3 +1486,16 @@ void slot_monitor::stop_all()
 	g_listening.clear();
 	set_monitored({});
 }
+
+obs_source_t *slot_monitor::main_source(const SceneSlot::Config &cfg)
+{
+	obs_source_t *main = nullptr;
+	for (auto *src : scene_audio_sources(cfg.scene_name)) {
+		const char *uuid = obs_source_get_uuid(src);
+		const bool linked = uuid && cfg.size_source_uuid == uuid;
+		if (!main || linked)
+			std::swap(main, src);
+		obs_source_release(src);
+	}
+	return main;
+}
