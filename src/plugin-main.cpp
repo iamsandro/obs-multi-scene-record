@@ -65,6 +65,7 @@ static void dock_event_cb(enum obs_frontend_event event, void *)
 	// source was released.
 	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING ||
 	    event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
+		listen::stop_all();
 		keep_audio::suspend();
 		return;
 	}
@@ -73,6 +74,7 @@ static void dock_event_cb(enum obs_frontend_event event, void *)
 		return;
 	}
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		listen::stop_all();
 		keep_audio::suspend();
 		if (g_dock)
 			g_dock->shutdown_ui();

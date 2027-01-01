@@ -7,6 +7,7 @@
 #include <QString>
 #include <QWidget>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -121,9 +122,57 @@ private:
 	uint32_t height_ = 0;
 };
 
+// Audio of a slot as it reaches its recording: the level of the slot's own
+// tracks in OBS's mix, and a button to listen to the scene.
+class AudioStrip : public QWidget {
+	Q_OBJECT
+public:
+	explicit AudioStrip(QWidget *parent = nullptr);
+
+	void set_state(const QString &tracks_text, bool recording, bool paused, bool listening);
+	void push_peak(float peak); // linear, about every 50 ms
+	bool has_signal() const { return silent_ticks_ < kSilentTicks; }
+
+	QToolButton *listen_btn = nullptr;
+	uint32_t tracks = 0;
+
+protected:
+	void paintEvent(QPaintEvent *e) override;
+
+private:
+	static constexpr int kSilentTicks = 40; // 2 s
+	void update_tip();
+	QString tracks_text_;
+	bool recording_ = false;
+	bool paused_ = false;
+	int listening_ = -1;
+	float level_db_ = -100.0f;
+	int silent_ticks_ = kSilentTicks;
+};
+
+// Peak of each of OBS's audio tracks, read from the same mix the encoders use.
+class TrackMeter {
+public:
+	TrackMeter() = default;
+	~TrackMeter() { disconnect(); }
+	TrackMeter(const TrackMeter &) = delete;
+	TrackMeter &operator=(const TrackMeter &) = delete;
+
+	void connect();
+	void disconnect();
+	float take_peak(size_t track); // and start a new reading
+
+private:
+	static void on_audio(void *param, size_t track, struct audio_data *data);
+	audio_t *audio_ = nullptr;
+	size_t planes_ = 0;
+	std::atomic<float> peaks_[MAX_AUDIO_MIXES] = {};
+};
+
 // One preview with its controls.
 struct SlotTile {
 	QFrame *frame = nullptr;
+	AudioStrip *audio = nullptr;
 	ScenePreview *preview = nullptr;
 	SlotRow *row = nullptr;
 	int look = -1;
@@ -157,6 +206,9 @@ protected:
 private:
 	void arrange();
 	void close_adopted();
+	void update_levels();
+	TrackMeter meter_;
+	QTimer *level_timer_ = nullptr;
 	QPointer<QWidget> adopted_;
 	QGridLayout *grid_ = nullptr;
 	QWidget *area_ = nullptr;

@@ -1393,3 +1393,96 @@ std::vector<keep_audio::Leak> keep_audio::find_leaks()
 			obs_source_release(src);
 	return leaks;
 }
+
+// =============================================================================
+// listening to a slot
+// =============================================================================
+
+namespace {
+
+struct Monitored {
+	obs_weak_source_t *weak = nullptr;
+	bool changed = false; // we turned monitoring on, so we turn it off
+};
+std::vector<std::string> g_listening;
+std::vector<Monitored> g_monitored;
+
+void set_monitored(const std::vector<obs_source_t *> &want)
+{
+	std::vector<Monitored> kept;
+	std::vector<obs_source_t *> have; // only compared
+	for (auto &m : g_monitored) {
+		obs_source_t *src = obs_weak_source_get_source(m.weak);
+		if (src && std::find(want.begin(), want.end(), src) != want.end()) {
+			kept.push_back(m);
+			have.push_back(src);
+		} else {
+			if (src) {
+				if (m.changed &&
+				    obs_source_get_monitoring_type(src) == OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT)
+					obs_source_set_monitoring_type(src, OBS_MONITORING_TYPE_NONE);
+				obs_source_dec_active(src);
+			}
+			obs_weak_source_release(m.weak);
+		}
+		obs_source_release(src);
+	}
+	for (auto *src : want) {
+		if (std::find(have.begin(), have.end(), src) != have.end())
+			continue;
+		Monitored m;
+		m.weak = obs_source_get_weak_source(src);
+		// Monitors stay silent while their source is inactive.
+		obs_source_inc_active(src);
+		if (obs_source_get_monitoring_type(src) == OBS_MONITORING_TYPE_NONE) {
+			obs_source_set_monitoring_type(src, OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT);
+			m.changed = true;
+		}
+		kept.push_back(m);
+	}
+	g_monitored = std::move(kept);
+}
+
+} // namespace
+
+bool listen::is_on(const std::string &slot_id)
+{
+	return std::find(g_listening.begin(), g_listening.end(), slot_id) != g_listening.end();
+}
+
+void listen::toggle(const std::string &slot_id, bool keep_others)
+{
+	const bool was_on = is_on(slot_id);
+	if (keep_others)
+		g_listening.erase(std::remove(g_listening.begin(), g_listening.end(), slot_id), g_listening.end());
+	else
+		g_listening.clear();
+	if (!was_on)
+		g_listening.push_back(slot_id);
+	sync();
+}
+
+void listen::sync()
+{
+	std::vector<obs_source_t *> want;
+	for (auto &s : SlotManager::instance().snapshot_slots().items) {
+		const auto &c = s->config();
+		if (!is_on(c.id))
+			continue;
+		for (auto *src : scene_audio_sources(c.scene_name)) {
+			if (std::find(want.begin(), want.end(), src) == want.end())
+				want.push_back(src);
+			else
+				obs_source_release(src);
+		}
+	}
+	set_monitored(want);
+	for (auto *src : want)
+		obs_source_release(src);
+}
+
+void listen::stop_all()
+{
+	g_listening.clear();
+	set_monitored({});
+}

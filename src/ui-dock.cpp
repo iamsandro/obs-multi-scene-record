@@ -51,6 +51,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 namespace {
@@ -60,7 +61,7 @@ const std::vector<SlotSize> kBuiltinSizes = {{1920, 1080}, {810, 1080}, {720, 96
 const QColor kRed(232, 72, 72);
 const QColor kAmber(230, 160, 50);
 
-enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview, Interact };
+enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview, Interact, Headphones };
 
 // Painted rather than taken from a font or theme, so the icons look the same
 // with every OBS theme and system font.
@@ -88,6 +89,13 @@ QIcon glyph(Glyph g, const QColor &color)
 		p.drawPolygon(tri, 3);
 		break;
 	}
+	case Glyph::Headphones:
+		p.drawRoundedRect(6, 25, 9, 16, 3, 3);
+		p.drawRoundedRect(33, 25, 9, 16, 3, 3);
+		p.setBrush(Qt::NoBrush);
+		p.setPen(QPen(color, 4));
+		p.drawArc(9, 8, 30, 36, 0, 180 * 16);
+		break;
 	case Glyph::Interact: { // mouse pointer
 		const QPoint arrow[] = {{14, 6}, {14, 37}, {21, 31}, {26, 42}, {32, 39}, {27, 29}, {37, 28}};
 		p.drawPolygon(arrow, 7);
@@ -773,6 +781,178 @@ void ScenePreview::mouseDoubleClickEvent(QMouseEvent *e)
 		emit double_clicked();
 }
 
+const QColor kGreen(80, 190, 100);
+const QColor kSilent(130, 130, 130);
+
+AudioStrip::AudioStrip(QWidget *parent) : QWidget(parent)
+{
+	setFixedHeight(28);
+	listen_btn = icon_button("Escuchar esta escena");
+	listen_btn->setFixedSize(28, 24);
+	auto *lay = new QHBoxLayout(this);
+	lay->setContentsMargins(0, 2, 4, 2);
+	lay->addStretch();
+	lay->addWidget(listen_btn);
+}
+
+void AudioStrip::set_state(const QString &tracks_text, bool recording, bool paused, bool listening)
+{
+	tracks_text_ = tracks_text;
+	recording_ = recording;
+	paused_ = paused;
+	if (listening_ != (int)listening) {
+		listening_ = listening;
+		listen_btn->setIcon(
+			glyph(Glyph::Headphones, listening ? kGreen : palette().color(QPalette::ButtonText)));
+		const QString tip = listening ? "Dejar de escuchar" : "Escuchar esta escena";
+		listen_btn->setAccessibleName(tip);
+		listen_btn->setToolTip(tip + QString::fromUtf8("\nCtrl + clic: sumar o quitar sin cambiar las demás"));
+	}
+	update_tip();
+	update();
+}
+
+void AudioStrip::update_tip()
+{
+	if (!tracks)
+		setToolTip(QString::fromUtf8("Este slot no tiene ninguna pista de audio elegida"));
+	else if (has_signal())
+		setToolTip(QString::fromUtf8(recording_ && !paused_ ? "Se está grabando el audio de: %1"
+								    : "Llega audio a: %1")
+				   .arg(tracks_text_));
+	else
+		setToolTip(QString::fromUtf8("No llega audio a: %1. Si la escena no está al aire, activá en Ajustes "
+					     "el audio de todas las escenas.")
+				   .arg(tracks_text_));
+}
+
+void AudioStrip::push_peak(float peak)
+{
+	const float db = peak > 0.00001f ? 20.0f * std::log10(peak) : -100.0f;
+	const bool had = has_signal();
+	// Quiet hiss below -60 dB counts as silence.
+	silent_ticks_ = db > -60.0f ? 0 : std::min(silent_ticks_ + 1, kSilentTicks);
+	const float next = std::max(db, level_db_ - 1.5f); // fast rise, smooth fall
+	if (had != has_signal())
+		update_tip();
+	else if (next == level_db_ || (next < -60.0f && level_db_ < -60.0f)) {
+		level_db_ = next;
+		return;
+	}
+	level_db_ = next;
+	update();
+}
+
+void AudioStrip::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing);
+	const bool signal = tracks && has_signal();
+	const bool warn = recording_ && !paused_ && !signal;
+	const QColor color = signal ? kGreen : warn ? kAmber : kSilent;
+	const int mid = height() / 2;
+
+	// Speaker: waves with audio, a cross without.
+	const QPoint speaker[] = {{5, mid - 3}, {9, mid - 3}, {14, mid - 8}, {14, mid + 8}, {9, mid + 3}, {5, mid + 3}};
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	p.drawPolygon(speaker, 6);
+	p.setBrush(Qt::NoBrush);
+	p.setPen(QPen(color, 2));
+	if (signal) {
+		p.drawArc(12, mid - 4, 8, 8, -60 * 16, 120 * 16);
+		p.drawArc(11, mid - 8, 15, 16, -60 * 16, 120 * 16);
+	} else {
+		p.drawLine(18, mid - 4, 25, mid + 4);
+		p.drawLine(25, mid - 4, 18, mid + 4);
+	}
+
+	QString text = tracks ? tracks_text_ : QString("Sin pista");
+	if (tracks && !signal)
+		text += ": sin audio";
+	p.setPen(warn ? kAmber : QColor(170, 170, 170));
+	const int right = listen_btn->x() - 8;
+	const int text_width = std::min(fontMetrics().horizontalAdvance(text), std::max(right - 90, 0));
+	p.drawText(QRect(right - text_width, 0, text_width, height()), Qt::AlignVCenter | Qt::AlignRight,
+		   fontMetrics().elidedText(text, Qt::ElideRight, text_width));
+
+	// Level bar from -60 to 0 dB, with OBS's own colour limits.
+	const QRectF bar(32, mid - 3, std::max(right - text_width - 42, 0), 6);
+	p.setPen(Qt::NoPen);
+	p.setBrush(QColor(70, 70, 70));
+	p.drawRect(bar);
+	auto part = [&](float from, float to, const QColor &c) {
+		const float top = std::min(level_db_, to);
+		if (top <= from)
+			return;
+		const double x = bar.left() + bar.width() * (from + 60.0) / 60.0;
+		p.fillRect(QRectF(x, bar.top(), bar.width() * (top - from) / 60.0, bar.height()), c);
+	};
+	part(-60.0f, -20.0f, kGreen);
+	part(-20.0f, -9.0f, kAmber);
+	part(-9.0f, 0.0f, kRed);
+}
+
+void TrackMeter::on_audio(void *param, size_t track, struct audio_data *data)
+{
+	auto *self = static_cast<TrackMeter *>(param);
+	float peak = 0.0f;
+	for (size_t ch = 0; ch < self->planes_; ++ch) {
+		const float *s = reinterpret_cast<const float *>(data->data[ch]);
+		for (uint32_t i = 0; s && i < data->frames; ++i)
+			peak = std::max(peak, std::fabs(s[i]));
+	}
+	float old = self->peaks_[track].load();
+	while (peak > old && !self->peaks_[track].compare_exchange_weak(old, peak)) {
+	}
+}
+
+void TrackMeter::connect()
+{
+	audio_t *audio = obs_get_audio();
+	if (audio == audio_)
+		return;
+	audio_ = nullptr; // a previous mixer is gone, and its connections with it
+	if (!audio)
+		return;
+	planes_ = std::min(audio_output_get_channels(audio), (size_t)MAX_AV_PLANES);
+	struct audio_convert_info planar = {};
+	planar.samples_per_sec = audio_output_get_sample_rate(audio);
+	planar.format = AUDIO_FORMAT_FLOAT_PLANAR;
+	planar.speakers = audio_output_get_info(audio)->speakers;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+		audio_output_connect(audio, i, &planar, &TrackMeter::on_audio, this);
+	audio_ = audio;
+}
+
+void TrackMeter::disconnect()
+{
+	if (audio_ && audio_ == obs_get_audio())
+		for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+			audio_output_disconnect(audio_, i, &TrackMeter::on_audio, this);
+	audio_ = nullptr;
+}
+
+float TrackMeter::take_peak(size_t track)
+{
+	return peaks_[track].exchange(0.0f);
+}
+
+void MultiviewWindow::update_levels()
+{
+	meter_.connect();
+	float peaks[MAX_AUDIO_MIXES];
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+		peaks[i] = meter_.take_peak(i);
+	for (auto &t : tiles) {
+		float peak = 0.0f;
+		for (size_t i = 0; i < MAX_AUDIO_MIXES; ++i)
+			if (t.audio->tracks & (1u << i))
+				peak = std::max(peak, peaks[i]);
+		t.audio->push_peak(peak);
+	}
+}
+
 MultiviewWindow::MultiviewWindow()
 {
 	setObjectName("msrMultiview");
@@ -813,6 +993,11 @@ MultiviewWindow::MultiviewWindow()
 	lay->addWidget(empty_, 1);
 	lay->addWidget(area_, 1);
 
+	level_timer_ = new QTimer(this);
+	level_timer_->setInterval(50);
+	connect(level_timer_, &QTimer::timeout, this, &MultiviewWindow::update_levels);
+	level_timer_->start();
+
 	resize(1280, 760);
 	restoreGeometry(QSettings("OBS Studio", "multi-scene-record").value("multiview/geometry").toByteArray());
 	if (isFullScreen())
@@ -851,6 +1036,7 @@ void MultiviewWindow::closeEvent(QCloseEvent *e)
 
 MultiviewWindow::~MultiviewWindow()
 {
+	listen::stop_all(); // its only controls go away with this window
 	close_adopted();
 	QSettings("OBS Studio", "multi-scene-record").setValue("multiview/geometry", saveGeometry());
 }
@@ -882,7 +1068,7 @@ void MultiviewWindow::arrange()
 		return;
 	// The column count that gives the largest 16:9 pictures, keeping enough
 	// width for the controls.
-	constexpr int kMinTileWidth = 400, kControlsHeight = 48;
+	constexpr int kMinTileWidth = 400, kControlsHeight = 76;
 	int best = 1;
 	double best_width = 0.0;
 	for (int c = 1; c <= n; ++c) {
@@ -998,6 +1184,7 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	connect(tick_timer_, &QTimer::timeout, this, [this]() {
 		SlotManager::instance().sync_linked_sizes();
 		keep_audio::sync();
+		listen::sync();
 		refresh();
 	});
 	tick_timer_->start();
@@ -1065,11 +1252,22 @@ SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
 	SlotTile t;
 	t.frame = new QFrame;
 	t.frame->setObjectName("msrTile");
+	t.audio = new AudioStrip;
+	connect(t.audio->listen_btn, &QToolButton::clicked, this, [this, id]() {
+		if (!obs_audio_monitoring_available()) {
+			QMessageBox::information(popup_parent(), "Escuchar",
+						 QString::fromUtf8("OBS no puede monitorizar audio en este sistema."));
+			return;
+		}
+		listen::toggle(id, QApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
+		refresh();
+	});
 	t.preview = new ScenePreview;
 	t.row = make_row(id);
 	auto *lay = new QVBoxLayout(t.frame);
 	lay->setContentsMargins(3, 3, 3, 0);
 	lay->setSpacing(0);
+	lay->addWidget(t.audio);
 	lay->addWidget(t.preview, 1);
 	lay->addWidget(t.row);
 	t.preview->setToolTip(QString::fromUtf8("Doble clic para interactuar con el navegador"));
@@ -1193,6 +1391,8 @@ void MultiSceneRecordDock::refresh()
 			views.push_back(t.row);
 			// A slot that borrows an encoder records its owner's picture.
 			t.preview->set_target(vc.scene_name, vc.width, vc.height);
+			t.audio->tracks = c.audio_tracks;
+			t.audio->set_state(tracks, running, running && st.paused, listen::is_on(c.id));
 			const int look = running ? (st.paused ? 3 : 2) : c.id == selected_id_ ? 1 : 0;
 			if (look != t.look) {
 				t.look = look;

@@ -249,3 +249,16 @@ struct Leak {
 std::vector<Leak> find_leaks();
 
 } // namespace keep_audio
+
+// --- listening to a slot -----------------------------------------------------
+
+// Plays the audio of chosen slots on OBS's monitoring device, on air or not.
+// What gets recorded does not change. UI thread only.
+namespace listen {
+
+bool is_on(const std::string &slot_id);
+void toggle(const std::string &slot_id, bool keep_others);
+void sync(); // follows sources added to or removed from the scenes
+void stop_all();
+
+} // namespace listen
