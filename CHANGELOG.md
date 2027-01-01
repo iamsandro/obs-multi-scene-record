@@ -30,6 +30,7 @@ following section headings as applicable:
 - Horizontal, vertical and size controls on every row. They resize the linked
   browser source and the slot together.
 - Option to keep the **audio of off-air scenes** active, off by default.
+- **Interact** button for slots whose scene has a browser source.
 - **Multiview** window: live preview and controls for every slot at once.
 - Optional per-slot **pause / resume**, off by default. Refused while another
   running slot shares the same video encoder.

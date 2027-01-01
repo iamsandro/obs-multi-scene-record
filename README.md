@@ -90,6 +90,8 @@ See [BUILD.md](BUILD.md) for full instructions.
 5. Enable the replay buffer in a slot's configuration if you want clipping without a continuous file.
 6. Assign hotkeys in OBS Settings → Hotkeys — each slot gets its own toggle and save-replay hotkey.
 
+If the scene has a browser source, its row shows a **pointer** button that opens OBS's **Interact** window, so you can click, type and scroll in the page. In the multiview, double-clicking the picture does the same. Whatever you do in the page shows up in the recording.
+
 The **⋯** menu on each row has **Configurar** (configure), **Guardar replay** (save replay, only if the slot has a replay buffer), **Desactivar slot** (disable) and **Eliminar** (delete). A disabled slot can't be started from the dock or from a hotkey.
 
 ### Recording sizes
