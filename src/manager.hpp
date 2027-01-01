@@ -265,4 +265,8 @@ void stop_all();
 // audio, else the first with audio. Returned with a reference; null if none.
 obs_source_t *main_source(const SceneSlot::Config &cfg);
 
+// Why the slot's tracks may be silent, from its main source.
+enum class AudioPath { Ok, NoSource, OtherTrack, MonitorOnly, Muted, VolumeZero, OffAir };
+AudioPath audio_path(const SceneSlot::Config &cfg);
+
 } // namespace slot_monitor

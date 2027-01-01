@@ -457,7 +457,8 @@ SourceItem canvas();
 
 // Sources in the scene that currently have a picture, including those inside
 // groups. A closed or minimized window has no size and is left out.
-std::vector<SourceItem> list_sources(const std::string &scene_name);
+// include_empty also lists those, with a size of 0.
+std::vector<SourceItem> list_sources(const std::string &scene_name, bool include_empty = false);
 
 // Overwrites cfg.width/height from the linked source. Returns true only when
 // the values changed; an unresolvable link keeps the last known size.

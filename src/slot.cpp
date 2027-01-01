@@ -587,6 +587,7 @@ struct EnumCtx {
 	std::vector<SourceItem> *out;
 	float sx = 1.0f;
 	float sy = 1.0f;
+	bool include_empty = false;
 };
 
 static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
@@ -596,7 +597,7 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	obs_sceneitem_get_scale(item, &scale);
 
 	if (obs_sceneitem_is_group(item)) {
-		EnumCtx child{ctx->out, ctx->sx * std::fabs(scale.x), ctx->sy * std::fabs(scale.y)};
+		EnumCtx child{ctx->out, ctx->sx * std::fabs(scale.x), ctx->sy * std::fabs(scale.y), ctx->include_empty};
 		obs_sceneitem_group_enum_items(item, enum_item, &child);
 		return true;
 	}
@@ -608,7 +609,7 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 
 	const uint32_t w = obs_source_get_width(src);
 	const uint32_t h = obs_source_get_height(src);
-	if (!w || !h)
+	if ((!w || !h) && !ctx->include_empty)
 		return true;
 
 	// Computed by hand instead of reading the item's cached box: OBS only
@@ -636,19 +637,22 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	b.browser = id && strcmp(id, "browser_source") == 0;
 	b.interactive = (obs_source_get_output_flags(src) & OBS_SOURCE_INTERACTION) != 0;
 	b.visible = obs_sceneitem_visible(item);
-	b.width = encoder_safe(fw * ctx->sx, 7680);
-	b.height = encoder_safe(fh * ctx->sy, 4320);
+	if (w && h) {
+		b.width = encoder_safe(fw * ctx->sx, 7680);
+		b.height = encoder_safe(fh * ctx->sy, 4320);
+	}
 	ctx->out->push_back(std::move(b));
 	return true;
 }
 
-std::vector<SourceItem> list_sources(const std::string &scene_name)
+std::vector<SourceItem> list_sources(const std::string &scene_name, bool include_empty)
 {
 	std::vector<SourceItem> out;
 	obs_source_t *src = fetch_scene_source(scene_name);
 	if (!src)
 		return out;
 	EnumCtx ctx{&out};
+	ctx.include_empty = include_empty;
 	obs_scene_enum_items(obs_scene_from_source(src), enum_item, &ctx);
 	obs_source_release(src);
 	return out;

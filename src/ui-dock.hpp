@@ -20,6 +20,7 @@
 class QAction;
 class QGridLayout;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QSlider;
 class QTimer;
@@ -126,8 +127,8 @@ private:
 	uint32_t height_ = 0;
 };
 
-// Volume of a slot's scene, with an icon that is green only while audio is
-// really being recorded: it reads the slot's own tracks in OBS's mix.
+// Volume of a slot's scene, with an icon that is green while sound reaches the
+// slot's own tracks in OBS's mix, which is what gets recorded.
 class AudioStrip : public QWidget {
 	Q_OBJECT
 public:
@@ -143,7 +144,7 @@ public:
 	uint32_t tracks = 0;
 
 private:
-	static constexpr int kSilentTicks = 40; // 2 s
+	static constexpr int kSilentTicks = 60; // 3 s
 	void update_icon();
 	void show_volume();
 	void set_volume(int position);
@@ -154,9 +155,32 @@ private:
 	obs_fader_t *fader_ = nullptr; // same scale as OBS's mixer
 	SceneSlot::Config cfg_;
 	bool recording_ = false; // and not paused
+	QString silence_reason_;
 	int listening_ = -1;
-	int icon_state_ = -1;
 	int silent_ticks_ = kSilentTicks;
+};
+
+// What the slot's main source shows: the address of a browser or the window of
+// a capture, both editable in place, and a button for its properties.
+class SourceBar : public QWidget {
+	Q_OBJECT
+public:
+	explicit SourceBar(QWidget *parent = nullptr);
+
+	void set_slot(const SceneSlot::Config &cfg);
+
+	QToolButton *properties_btn = nullptr;
+
+private:
+	obs_source_t *source() const; // with a reference; null if gone
+	void apply_url();
+	void fill_windows();
+
+	std::string source_name_;
+	const char *window_key_ = nullptr; // setting that holds the window
+	QLineEdit *url_ = nullptr;
+	QToolButton *window_ = nullptr;
+	QLabel *name_ = nullptr;
 };
 
 // Peak of each of OBS's audio tracks, read from the same mix the encoders use.
@@ -182,6 +206,7 @@ private:
 struct SlotTile {
 	QFrame *frame = nullptr;
 	AudioStrip *audio = nullptr;
+	SourceBar *source = nullptr;
 	ScenePreview *preview = nullptr;
 	SlotRow *row = nullptr;
 	int look = -1;
@@ -233,7 +258,7 @@ private:
 	void update_levels();
 	TrackMeter meter_;
 	QTimer *level_timer_ = nullptr;
-	QPointer<QWidget> adopted_;
+	std::vector<QPointer<QWidget>> adopted_;
 	QGridLayout *grid_ = nullptr;
 	QWidget *area_ = nullptr;
 	QLabel *empty_ = nullptr;
@@ -278,7 +303,8 @@ private:
 	void on_record(const std::string &id);
 	void on_pause(const std::string &id);
 	void on_interact(const std::string &id);
-	void attach_interaction_to_multiview();
+	void on_properties(const std::string &id);
+	void attach_window_to_multiview(const char *class_name);
 	void on_configure(const std::string &id);
 	void on_toggle_enabled(const std::string &id);
 	void on_remove(const std::string &id);

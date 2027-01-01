@@ -35,6 +35,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -57,6 +58,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -78,7 +80,8 @@ enum class Glyph {
 	Interact,
 	Headphones,
 	Expand,
-	Collapse
+	Collapse,
+	Properties
 };
 
 // Painted rather than taken from a font or theme, so the icons look the same
@@ -124,6 +127,16 @@ QIcon glyph(Glyph g, const QColor &color)
 			}
 		break;
 	}
+	case Glyph::Properties: // gear
+		p.translate(24, 24);
+		for (int i = 0; i < 8; ++i) {
+			p.drawRoundedRect(-4, -20, 8, 10, 2, 2);
+			p.rotate(45);
+		}
+		p.setBrush(Qt::NoBrush);
+		p.setPen(QPen(color, 7));
+		p.drawEllipse(QPoint(0, 0), 11, 11);
+		break;
 	case Glyph::Headphones:
 		p.drawRoundedRect(6, 25, 9, 16, 3, 3);
 		p.drawRoundedRect(33, 25, 9, 16, 3, 3);
@@ -880,7 +893,7 @@ AudioStrip::AudioStrip(QWidget *parent) : QWidget(parent)
 	icon_->setFixedSize(32, 24);
 	volume_ = new VolumeSlider;
 	volume_->setRange(0, 1000);
-	volume_->setMinimumWidth(60);
+	volume_->setFixedWidth(120);
 	volume_->setAccessibleName("Volumen");
 	connect(volume_, &QSlider::valueChanged, this, &AudioStrip::set_volume);
 	tracks_label_ = new QLabel;
@@ -894,8 +907,9 @@ AudioStrip::AudioStrip(QWidget *parent) : QWidget(parent)
 	auto *lay = new QHBoxLayout(this);
 	lay->setContentsMargins(4, 2, 4, 2);
 	lay->addWidget(icon_);
-	lay->addWidget(volume_, 1);
+	lay->addWidget(volume_);
 	lay->addWidget(tracks_label_);
+	lay->addStretch();
 	lay->addWidget(listen_btn);
 	lay->addWidget(expand_btn);
 	update_icon();
@@ -911,6 +925,32 @@ void AudioStrip::set_state(const SceneSlot::Config &cfg, const QString &tracks_t
 	cfg_ = cfg;
 	tracks = cfg.audio_tracks;
 	recording_ = recording;
+	switch (slot_monitor::audio_path(cfg)) {
+	case slot_monitor::AudioPath::Ok:
+		silence_reason_ = "Ahora hay silencio.";
+		break;
+	case slot_monitor::AudioPath::NoSource:
+		silence_reason_ = QString::fromUtf8("La escena no tiene fuentes con audio visibles.");
+		break;
+	case slot_monitor::AudioPath::OtherTrack:
+		silence_reason_ = QString::fromUtf8("La fuente no envía su audio a la pista de este slot. Revisalo en "
+						    "Editar, Propiedades avanzadas de audio.");
+		break;
+	case slot_monitor::AudioPath::MonitorOnly:
+		silence_reason_ = QString::fromUtf8("La fuente está en \"Solo monitorización\": se oye, pero no se "
+						    "graba.");
+		break;
+	case slot_monitor::AudioPath::Muted:
+		silence_reason_ = QString::fromUtf8("La fuente está silenciada en el mezclador de OBS.");
+		break;
+	case slot_monitor::AudioPath::VolumeZero:
+		silence_reason_ = QString::fromUtf8("El volumen está en cero.");
+		break;
+	case slot_monitor::AudioPath::OffAir:
+		silence_reason_ = QString::fromUtf8("La escena no está al aire. Activá en Ajustes el audio de todas "
+						    "las escenas.");
+		break;
+	}
 	tracks_label_->setText(tracks_text.isEmpty() ? QString("Sin pista") : tracks_text);
 	if (listening_ != (int)listening) {
 		listening_ = listening;
@@ -971,22 +1011,215 @@ void AudioStrip::set_volume(int position)
 void AudioStrip::update_icon()
 {
 	const bool audio = tracks && silent_ticks_ < kSilentTicks;
-	const int state = (audio ? 1 : 0) | (recording_ ? 2 : 0);
-	if (state == icon_state_)
+	const QString tip = audio ? QString::fromUtf8(recording_ ? "Se está grabando con audio"
+								 : "Hay audio. El slot no está grabando")
+				  : QString::fromUtf8(recording_ ? "Se está grabando SIN audio. " : "Sin audio. ") +
+					    (tracks ? silence_reason_
+						    : QString::fromUtf8("El slot no tiene pistas de audio elegidas."));
+	if (tip == icon_->toolTip())
 		return;
-	icon_state_ = state;
-	icon_->setPixmap(speaker(audio && recording_));
-	icon_->setToolTip(recording_ ? (audio ? QString::fromUtf8("Se está grabando con audio")
-					      : QString::fromUtf8("Se está grabando sin audio"))
-				     : (audio ? QString::fromUtf8("No está grabando. Hay audio listo para grabar")
-					      : QString::fromUtf8("No está grabando. Ahora no hay audio")));
+	icon_->setPixmap(speaker(audio));
+	icon_->setToolTip(tip);
 }
 
 void AudioStrip::push_peak(float peak)
 {
-	// Quiet hiss below -60 dB counts as silence.
-	silent_ticks_ = peak > 0.001f ? 0 : std::min(silent_ticks_ + 1, kSilentTicks);
+	// Anything but digital silence counts: quiet videos are recorded too.
+	silent_ticks_ = peak > 0.00001f ? 0 : std::min(silent_ticks_ + 1, kSilentTicks);
 	update_icon();
+}
+
+// Setting that names the captured window, for the sources that have one.
+static const char *window_setting(obs_source_t *src)
+{
+	const char *id = obs_source_get_unversioned_id(src);
+	if (!id)
+		return nullptr;
+	if (strcmp(id, "window_capture") == 0)
+		return "window";
+	if (strcmp(id, "xcomposite_input") == 0)
+		return "capture_window";
+	if (strcmp(id, "game_capture") == 0) {
+		obs_data_t *d = obs_source_get_settings(src);
+		const bool window = strcmp(obs_data_get_string(d, "capture_mode"), "window") == 0;
+		obs_data_release(d);
+		return window ? "window" : nullptr;
+	}
+	return nullptr;
+}
+
+// OBS stores windows as "title:class:program", with ':' and '#' escaped.
+static QString window_title(const char *value)
+{
+	QString title = QString::fromUtf8(value).section(':', 0, 0);
+	title.replace("#3A", ":").replace("#22", "#");
+	return title.isEmpty() ? QString("Elegir ventana...") : title;
+}
+
+SourceBar::SourceBar(QWidget *parent) : QWidget(parent)
+{
+	constexpr int kMaxFieldWidth = 700;
+	setFixedHeight(28);
+	url_ = new QLineEdit;
+	url_->setPlaceholderText("https://");
+	url_->setStyleSheet("padding:0px 8px;"); // the theme's padding cuts the text at this height
+	url_->setToolTip(QString::fromUtf8("Dirección del navegador. Enter para abrirla"));
+	url_->setAccessibleName(QString::fromUtf8("Dirección del navegador"));
+	connect(url_, &QLineEdit::returnPressed, this, &SourceBar::apply_url);
+	window_ = new QToolButton;
+	window_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+	window_->setPopupMode(QToolButton::InstantPopup);
+	window_->setToolTip("Ventana capturada. Clic para elegir otra");
+	window_->setAccessibleName("Ventana capturada");
+	window_->setMenu(new QMenu(window_));
+	connect(window_->menu(), &QMenu::aboutToShow, this, &SourceBar::fill_windows);
+	name_ = new QLabel;
+	name_->setTextFormat(Qt::PlainText);
+	name_->setStyleSheet("color:rgb(170,170,170);");
+	properties_btn = icon_button("Propiedades de la fuente");
+	properties_btn->setFixedSize(28, 24);
+	properties_btn->setIcon(glyph(Glyph::Properties, palette().color(QPalette::ButtonText)));
+
+	auto *lay = new QHBoxLayout(this);
+	lay->setContentsMargins(4, 2, 4, 2);
+	for (QWidget *w : std::initializer_list<QWidget *>{url_, window_, name_}) {
+		w->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+		w->setMaximumWidth(kMaxFieldWidth);
+		w->setFixedHeight(24);
+		w->hide();
+		lay->addWidget(w, 1);
+	}
+	lay->addWidget(properties_btn);
+	lay->addStretch();
+}
+
+obs_source_t *SourceBar::source() const
+{
+	return source_name_.empty() ? nullptr : obs_get_source_by_name(source_name_.c_str());
+}
+
+void SourceBar::set_slot(const SceneSlot::Config &cfg)
+{
+	// The linked source, else the first browser, else the first source.
+	const size_link::SourceItem *main = nullptr;
+	const auto sources = size_link::list_sources(cfg.scene_name, true);
+	for (const auto &s : sources) {
+		if (!s.visible)
+			continue;
+		if (s.uuid == cfg.size_source_uuid) {
+			main = &s;
+			break;
+		}
+		if (!main || (s.browser && !main->browser))
+			main = &s;
+	}
+	const std::string name = main ? main->name : std::string();
+	const bool changed = name != source_name_;
+	source_name_ = name;
+	properties_btn->setEnabled(main != nullptr);
+
+	obs_source_t *src = source();
+	window_key_ = src ? window_setting(src) : nullptr;
+	const bool browser = src && main->browser;
+	url_->setVisible(browser);
+	window_->setVisible(window_key_ != nullptr);
+	name_->setVisible(!browser && !window_key_);
+	if (!src) {
+		name_->setText("Sin fuentes");
+		return;
+	}
+	obs_data_t *d = obs_source_get_settings(src);
+	if (browser) {
+		const bool local = obs_data_get_bool(d, "is_local_file");
+		url_->setReadOnly(local);
+		const QString now = QString::fromUtf8(obs_data_get_string(d, local ? "local_file" : "url"));
+		// Never overwrite an address that is being typed.
+		if ((changed || !url_->hasFocus()) && url_->text() != now) {
+			url_->setText(now);
+			url_->setCursorPosition(0);
+		}
+	} else if (window_key_) {
+		const QString title = window_title(obs_data_get_string(d, window_key_));
+		window_->setText(window_->fontMetrics().elidedText(title, Qt::ElideRight, window_->width() - 24));
+	} else {
+		name_->setText(QString::fromStdString(name));
+	}
+	obs_data_release(d);
+	obs_source_release(src);
+}
+
+void SourceBar::apply_url()
+{
+	QString url = url_->text().trimmed();
+	obs_source_t *src = url.isEmpty() || url_->isReadOnly() ? nullptr : source();
+	if (!src)
+		return;
+	if (!url.contains("://") && !url.startsWith("about:") && !url.startsWith("data:"))
+		url.prepend("https://");
+	obs_data_t *now = obs_source_get_settings(src);
+	const bool same = url == QString::fromUtf8(obs_data_get_string(now, "url"));
+	obs_data_release(now);
+	if (same) {
+		// Same address: reload, through the browser's own button.
+		obs_properties_t *props = obs_source_properties(src);
+		if (obs_property_t *reload = obs_properties_get(props, "refreshnocache"))
+			obs_property_button_clicked(reload, src);
+		obs_properties_destroy(props);
+	} else {
+		obs_data_t *d = obs_data_create();
+		obs_data_set_string(d, "url", url.toUtf8().constData());
+		obs_source_update(src, d); // merges: the other settings are kept
+		obs_data_release(d);
+	}
+	obs_source_release(src);
+	url_->setText(url);
+	url_->clearFocus();
+}
+
+void SourceBar::fill_windows()
+{
+	QMenu *menu = window_->menu();
+	menu->clear();
+	obs_source_t *src = source();
+	if (!src || !window_key_) {
+		obs_source_release(src);
+		return;
+	}
+	obs_data_t *d = obs_source_get_settings(src);
+	const std::string current = obs_data_get_string(d, window_key_);
+	obs_data_release(d);
+
+	const std::string key = window_key_;
+	obs_properties_t *props = obs_source_properties(src);
+	obs_property_t *list = obs_properties_get(props, window_key_);
+	const size_t count = list ? obs_property_list_item_count(list) : 0;
+	for (size_t i = 0; i < count; ++i) {
+		const char *name = obs_property_list_item_name(list, i);
+		const char *value = obs_property_list_item_string(list, i);
+		if (!name || !*name || !value || !*value)
+			continue;
+		QString text = menu->fontMetrics().elidedText(QString::fromUtf8(name), Qt::ElideRight, 600);
+		QAction *a = menu->addAction(text.replace("&", "&&"));
+		a->setCheckable(true);
+		a->setChecked(current == value);
+		a->setEnabled(!obs_property_list_item_disabled(list, i));
+		connect(a, &QAction::triggered, this, [this, key, v = std::string(value)]() {
+			obs_source_t *target = source();
+			if (!target)
+				return;
+			obs_data_t *set = obs_data_create();
+			obs_data_set_string(set, key.c_str(), v.c_str());
+			obs_source_update(target, set);
+			obs_data_release(set);
+			obs_source_release(target);
+			window_->setText(window_->fontMetrics().elidedText(window_title(v.c_str()), Qt::ElideRight,
+									   window_->width() - 24));
+		});
+	}
+	if (menu->isEmpty())
+		menu->addAction("No hay ventanas abiertas")->setEnabled(false);
+	obs_properties_destroy(props);
+	obs_source_release(src);
 }
 
 void TrackMeter::on_audio(void *param, size_t track, struct audio_data *data)
@@ -1115,7 +1348,7 @@ MultiviewWindow::MultiviewWindow()
 
 void MultiviewWindow::adopt(QWidget *window)
 {
-	adopted_ = window;
+	adopted_.push_back(window);
 	window->winId(); // both need a native window
 	winId();
 	window->windowHandle()->setTransientParent(windowHandle());
@@ -1133,8 +1366,11 @@ void MultiviewWindow::close_adopted()
 {
 	// Windows destroys owned windows together with their owner, behind Qt's
 	// back. Close it properly before that.
-	if (adopted_)
-		adopted_->close();
+	const auto windows = std::move(adopted_);
+	adopted_.clear();
+	for (const auto &w : windows)
+		if (w)
+			w->close();
 }
 
 void MultiviewWindow::closeEvent(QCloseEvent *e)
@@ -1210,6 +1446,7 @@ void MultiviewWindow::show_controls(bool visible)
 		if (!is_solo(t.row->slot_id))
 			continue;
 		t.audio->setVisible(visible);
+		t.source->setVisible(visible);
 		t.row->setVisible(visible);
 	}
 }
@@ -1262,7 +1499,7 @@ void MultiviewWindow::arrange()
 	}
 	// The column count that gives the largest 16:9 pictures, keeping enough
 	// width for the controls.
-	constexpr int kMinTileWidth = 400, kControlsHeight = 76;
+	constexpr int kMinTileWidth = 400, kControlsHeight = 104;
 	int best = 1;
 	double best_width = 0.0;
 	for (int c = 1; c <= n; ++c) {
@@ -1455,12 +1692,15 @@ SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
 		slot_monitor::toggle(id, QApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
 		refresh();
 	});
+	t.source = new SourceBar;
+	connect(t.source->properties_btn, &QToolButton::clicked, this, [this, id]() { on_properties(id); });
 	t.preview = new ScenePreview;
 	t.row = make_row(id);
 	auto *lay = new QVBoxLayout(t.frame);
 	lay->setContentsMargins(3, 3, 3, 0);
 	lay->setSpacing(0);
 	lay->addWidget(t.audio);
+	lay->addWidget(t.source);
 	lay->addWidget(t.preview, 1);
 	lay->addWidget(t.row);
 	t.preview->setToolTip(QString::fromUtf8("Doble clic para interactuar con el navegador"));
@@ -1595,6 +1835,7 @@ void MultiSceneRecordDock::refresh()
 			// A slot that borrows an encoder records its owner's picture.
 			t.preview->set_target(vc.scene_name, vc.width, vc.height);
 			t.audio->set_state(c, tracks, running && !st.paused, slot_monitor::is_on(c.id));
+			t.source->set_slot(c);
 			const int look = running ? (st.paused ? 3 : 2) : c.id == selected_id_ ? 1 : 0;
 			if (look != t.look) {
 				t.look = look;
@@ -1790,19 +2031,22 @@ void MultiSceneRecordDock::on_pause(const std::string &id)
 	refresh();
 }
 
-static QWidget *interaction_window()
+// An Interact or Properties window of OBS, if one is open.
+static QWidget *source_window(const char *class_name = nullptr)
 {
 	for (auto *w : QApplication::topLevelWidgets())
-		if (w->isVisible() && w->inherits("OBSBasicInteraction"))
+		if (w->isVisible() &&
+		    (class_name ? w->inherits(class_name)
+				: w->inherits("OBSBasicInteraction") || w->inherits("OBSBasicProperties")))
 			return w;
 	return nullptr;
 }
 
-void MultiSceneRecordDock::attach_interaction_to_multiview()
+void MultiSceneRecordDock::attach_window_to_multiview(const char *class_name)
 {
-	// OBS makes its Interact window belong to the main window. Windows raises
+	// OBS makes these windows belong to its main window. Windows raises
 	// both together, and the main window then covers the multiview.
-	QWidget *w = interaction_window();
+	QWidget *w = source_window(class_name);
 	if (!w || !multiview_)
 		return;
 	multiview_->adopt(w);
@@ -1810,12 +2054,52 @@ void MultiSceneRecordDock::attach_interaction_to_multiview()
 		// Let the system finish choosing the next active window first.
 		QTimer::singleShot(50, this, [this]() {
 			// OBS replaces the window when another source is opened.
-			if (!multiview_ || multiview_->isMinimized() || interaction_window())
+			if (!multiview_ || multiview_->isMinimized() || source_window())
 				return;
 			multiview_->raise();
 			multiview_->activateWindow();
 		});
 	});
+}
+
+// Asks which one when there are several. Empty if cancelled.
+static std::string choose_source(const std::vector<size_link::SourceItem> &sources, QWidget *parent)
+{
+	if (sources.size() == 1)
+		return sources.front().name;
+	QMenu menu(parent);
+	for (const auto &src : sources)
+		menu.addAction(QString::fromStdString(src.name).replace("&", "&&"))
+			->setData(QString::fromStdString(src.name));
+	const QAction *picked = menu.exec(QCursor::pos());
+	return picked ? picked->data().toString().toStdString() : std::string();
+}
+
+void MultiSceneRecordDock::on_properties(const std::string &id)
+{
+	select_row(id);
+	auto s = find_slot(id);
+	if (!s)
+		return;
+	const SceneSlot::Config c = s->config();
+	std::vector<size_link::SourceItem> sources;
+	for (auto &item : size_link::list_sources(c.scene_name, true)) {
+		if (!item.visible)
+			continue;
+		if (item.uuid == c.size_source_uuid) {
+			sources = {item};
+			break;
+		}
+		sources.push_back(std::move(item));
+	}
+	if (sources.empty())
+		return;
+	const std::string name = choose_source(sources, popup_parent());
+	if (obs_source_t *src = name.empty() ? nullptr : obs_get_source_by_name(name.c_str())) {
+		obs_frontend_open_source_properties(src);
+		obs_source_release(src);
+		attach_window_to_multiview("OBSBasicProperties");
+	}
 }
 
 void MultiSceneRecordDock::on_interact(const std::string &id)
@@ -1828,21 +2112,12 @@ void MultiSceneRecordDock::on_interact(const std::string &id)
 	const auto sources = interactive_sources(s->config());
 	if (sources.empty())
 		return;
-	std::string name = sources.front().name;
-	if (sources.size() > 1) {
-		QMenu menu(popup_parent());
-		for (const auto &src : sources)
-			menu.addAction(QString::fromStdString(src.name));
-		const QAction *picked = menu.exec(QCursor::pos());
-		if (!picked)
-			return;
-		name = picked->text().toStdString();
-	}
+	const std::string name = choose_source(sources, popup_parent());
 	if (obs_source_t *src = obs_get_source_by_name(name.c_str())) {
 		obs_frontend_open_source_interaction(src);
 		obs_source_release(src);
 		if (from_multiview)
-			attach_interaction_to_multiview();
+			attach_window_to_multiview("OBSBasicInteraction");
 	}
 }
 

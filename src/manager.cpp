@@ -1499,3 +1499,26 @@ obs_source_t *slot_monitor::main_source(const SceneSlot::Config &cfg)
 	}
 	return main;
 }
+
+slot_monitor::AudioPath slot_monitor::audio_path(const SceneSlot::Config &cfg)
+{
+	obs_source_t *src = main_source(cfg);
+	if (!src)
+		return AudioPath::NoSource;
+	std::vector<obs_source_t *> on_air; // the keeper's sources included
+	collect_on_air(nullptr, on_air);
+
+	AudioPath path = AudioPath::Ok;
+	if (!(obs_source_get_audio_mixers(src) & cfg.audio_tracks))
+		path = AudioPath::OtherTrack;
+	else if (obs_source_get_monitoring_type(src) == OBS_MONITORING_TYPE_MONITOR_ONLY)
+		path = AudioPath::MonitorOnly;
+	else if (obs_source_muted(src))
+		path = AudioPath::Muted;
+	else if (obs_source_get_volume(src) <= 0.0f)
+		path = AudioPath::VolumeZero;
+	else if (std::find(on_air.begin(), on_air.end(), src) == on_air.end())
+		path = AudioPath::OffAir;
+	obs_source_release(src);
+	return path;
+}
