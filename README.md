@@ -4,8 +4,9 @@ An OBS Studio plugin that lets you record and clip from multiple scenes simultan
 
 > This is a fork of [Toni19944/obs-multi-scene-record](https://github.com/Toni19944/obs-multi-scene-record), based on v0.7.3. See [What this fork adds](#what-this-fork-adds).
 
-![Dock panel](multi_scene_record_dock.png)
-![Slot configuration](multi_scene_record_conf.png)
+![Dock panel](dock_it.png)
+
+![Slot configuration](vista_multiple.png)
 
 ---
 
