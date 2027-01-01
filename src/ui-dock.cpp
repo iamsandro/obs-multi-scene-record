@@ -1036,7 +1036,7 @@ void MultiviewWindow::closeEvent(QCloseEvent *e)
 
 MultiviewWindow::~MultiviewWindow()
 {
-	listen::stop_all(); // its only controls go away with this window
+	slot_monitor::stop_all(); // its only controls go away with this window
 	close_adopted();
 	QSettings("OBS Studio", "multi-scene-record").setValue("multiview/geometry", saveGeometry());
 }
@@ -1184,7 +1184,7 @@ MultiSceneRecordDock::MultiSceneRecordDock(QWidget *parent) : QWidget(parent)
 	connect(tick_timer_, &QTimer::timeout, this, [this]() {
 		SlotManager::instance().sync_linked_sizes();
 		keep_audio::sync();
-		listen::sync();
+		slot_monitor::sync();
 		refresh();
 	});
 	tick_timer_->start();
@@ -1259,7 +1259,7 @@ SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
 						 QString::fromUtf8("OBS no puede monitorizar audio en este sistema."));
 			return;
 		}
-		listen::toggle(id, QApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
+		slot_monitor::toggle(id, QApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
 		refresh();
 	});
 	t.preview = new ScenePreview;
@@ -1392,7 +1392,7 @@ void MultiSceneRecordDock::refresh()
 			// A slot that borrows an encoder records its owner's picture.
 			t.preview->set_target(vc.scene_name, vc.width, vc.height);
 			t.audio->tracks = c.audio_tracks;
-			t.audio->set_state(tracks, running, running && st.paused, listen::is_on(c.id));
+			t.audio->set_state(tracks, running, running && st.paused, slot_monitor::is_on(c.id));
 			const int look = running ? (st.paused ? 3 : 2) : c.id == selected_id_ ? 1 : 0;
 			if (look != t.look) {
 				t.look = look;

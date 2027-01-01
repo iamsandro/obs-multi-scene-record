@@ -254,11 +254,11 @@ std::vector<Leak> find_leaks();
 
 // Plays the audio of chosen slots on OBS's monitoring device, on air or not.
 // What gets recorded does not change. UI thread only.
-namespace listen {
+namespace slot_monitor {
 
 bool is_on(const std::string &slot_id);
 void toggle(const std::string &slot_id, bool keep_others);
 void sync(); // follows sources added to or removed from the scenes
 void stop_all();
 
-} // namespace listen
+} // namespace slot_monitor

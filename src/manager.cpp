@@ -1445,12 +1445,12 @@ void set_monitored(const std::vector<obs_source_t *> &want)
 
 } // namespace
 
-bool listen::is_on(const std::string &slot_id)
+bool slot_monitor::is_on(const std::string &slot_id)
 {
 	return std::find(g_listening.begin(), g_listening.end(), slot_id) != g_listening.end();
 }
 
-void listen::toggle(const std::string &slot_id, bool keep_others)
+void slot_monitor::toggle(const std::string &slot_id, bool keep_others)
 {
 	const bool was_on = is_on(slot_id);
 	if (keep_others)
@@ -1462,7 +1462,7 @@ void listen::toggle(const std::string &slot_id, bool keep_others)
 	sync();
 }
 
-void listen::sync()
+void slot_monitor::sync()
 {
 	std::vector<obs_source_t *> want;
 	for (auto &s : SlotManager::instance().snapshot_slots().items) {
@@ -1481,7 +1481,7 @@ void listen::sync()
 		obs_source_release(src);
 }
 
-void listen::stop_all()
+void slot_monitor::stop_all()
 {
 	g_listening.clear();
 	set_monitored({});
