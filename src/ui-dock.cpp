@@ -13,6 +13,7 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -48,7 +49,7 @@ const std::vector<SlotSize> kBuiltinSizes = {{1920, 1080}, {810, 1080}, {720, 96
 const QColor kRed(232, 72, 72);
 const QColor kAmber(230, 160, 50);
 
-enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview };
+enum class Glyph { Record, Stop, Pause, Resume, Horizontal, Vertical, Settings, Multiview, Interact };
 
 // Painted rather than taken from a font or theme, so the icons look the same
 // with every OBS theme and system font.
@@ -74,6 +75,11 @@ QIcon glyph(Glyph g, const QColor &color)
 	case Glyph::Resume: {
 		const QPoint tri[] = {{14, 9}, {39, 24}, {14, 39}};
 		p.drawPolygon(tri, 3);
+		break;
+	}
+	case Glyph::Interact: { // mouse pointer
+		const QPoint arrow[] = {{14, 6}, {14, 37}, {21, 31}, {26, 42}, {32, 39}, {27, 29}, {37, 28}};
+		p.drawPolygon(arrow, 7);
 		break;
 	}
 	case Glyph::Multiview: // four tiles
@@ -173,6 +179,21 @@ SceneSlot::Config video_config(const SceneSlot::Config &c)
 	    SlotManager::instance().config_by_slot_id(c.shared_encoder_slot_id, owner))
 		return owner;
 	return c;
+}
+
+// Visible sources of the slot's scene that accept interaction. Just the linked
+// one when it is among them, since that is the slot's main source.
+std::vector<size_link::SourceItem> interactive_sources(const SceneSlot::Config &c)
+{
+	std::vector<size_link::SourceItem> out;
+	for (auto &s : size_link::list_sources(c.scene_name)) {
+		if (!s.interactive || !s.visible)
+			continue;
+		if (s.uuid == c.size_source_uuid)
+			return {s};
+		out.push_back(std::move(s));
+	}
+	return out;
 }
 
 // The scene being edited: preview in studio mode, otherwise the live one.
@@ -468,6 +489,10 @@ SlotRow::SlotRow(QWidget *parent) : QFrame(parent)
 	size_btn->setPopupMode(QToolButton::InstantPopup);
 	size_btn->setToolTip("Elegir medida");
 
+	interact_btn = icon_button("Interactuar con el navegador");
+	interact_btn->setIcon(glyph(Glyph::Interact, palette().color(QPalette::ButtonText)));
+	interact_btn->hide();
+
 	more_btn = icon_button(QString::fromUtf8("Más opciones"));
 	more_btn->setText(QString::fromUtf8("\xe2\x8b\xaf"));
 	more_btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -490,6 +515,7 @@ SlotRow::SlotRow(QWidget *parent) : QFrame(parent)
 	lay->addWidget(horizontal_btn);
 	lay->addWidget(vertical_btn);
 	lay->addWidget(size_btn);
+	lay->addWidget(interact_btn);
 	lay->addWidget(more_btn);
 }
 
@@ -730,6 +756,12 @@ void ScenePreview::mousePressEvent(QMouseEvent *e)
 		emit clicked();
 }
 
+void ScenePreview::mouseDoubleClickEvent(QMouseEvent *e)
+{
+	if (e->button() == Qt::LeftButton)
+		emit double_clicked();
+}
+
 MultiviewWindow::MultiviewWindow()
 {
 	setObjectName("msrMultiview");
@@ -808,7 +840,7 @@ void MultiviewWindow::arrange()
 		return;
 	// The column count that gives the largest 16:9 pictures, keeping enough
 	// width for the controls.
-	constexpr int kMinTileWidth = 370, kControlsHeight = 48;
+	constexpr int kMinTileWidth = 400, kControlsHeight = 48;
 	int best = 1;
 	double best_width = 0.0;
 	for (int c = 1; c <= n; ++c) {
@@ -967,6 +999,7 @@ SlotRow *MultiSceneRecordDock::make_row(const std::string &id)
 	sizes->addSeparator();
 	connect(sizes->addAction("Editar medidas..."), &QAction::triggered, this, &MultiSceneRecordDock::on_settings);
 	r->size_btn->setMenu(sizes);
+	connect(r->interact_btn, &QToolButton::clicked, this, [this, id]() { on_interact(id); });
 	connect(r->configure_action, &QAction::triggered, this, [this, id]() { on_configure(id); });
 	connect(r->replay_action, &QAction::triggered, this, [id]() {
 		if (auto s = find_slot(id))
@@ -997,6 +1030,8 @@ SlotTile MultiSceneRecordDock::make_tile(const std::string &id)
 	lay->setSpacing(0);
 	lay->addWidget(t.preview, 1);
 	lay->addWidget(t.row);
+	t.preview->setToolTip(QString::fromUtf8("Doble clic para interactuar con el navegador"));
+	connect(t.preview, &ScenePreview::double_clicked, this, [this, id]() { on_interact(id); });
 	connect(t.preview, &ScenePreview::clicked, this, [this, id]() {
 		select_row(id);
 		select_on_canvas(id);
@@ -1109,6 +1144,7 @@ void MultiSceneRecordDock::refresh()
 			tip += QString::fromUtf8("\nEl encoder elegido no está disponible: se usa x264");
 
 		const bool horizontal = vc.width >= vc.height;
+		const bool interactive = !interactive_sources(c).empty();
 		std::vector<SlotRow *> views = {rows_[i]};
 		if (multiview_) {
 			SlotTile &t = multiview_->tiles[i];
@@ -1137,6 +1173,7 @@ void MultiSceneRecordDock::refresh()
 			r->size_btn->setText(size);
 			// A slot already paused keeps the button, so it can be resumed.
 			r->pause_btn->setVisible(settings_.allow_pause || (running && st.paused));
+			r->interact_btn->setVisible(interactive);
 			r->configure_action->setEnabled(!running);
 			r->replay_action->setVisible(c.replay_enabled);
 			r->replay_action->setEnabled(running && !st.paused);
@@ -1307,6 +1344,31 @@ void MultiSceneRecordDock::on_pause(const std::string &id)
 		break;
 	}
 	refresh();
+}
+
+void MultiSceneRecordDock::on_interact(const std::string &id)
+{
+	select_row(id);
+	auto s = find_slot(id);
+	if (!s)
+		return;
+	const auto sources = interactive_sources(s->config());
+	if (sources.empty())
+		return;
+	std::string name = sources.front().name;
+	if (sources.size() > 1) {
+		QMenu menu(popup_parent());
+		for (const auto &src : sources)
+			menu.addAction(QString::fromStdString(src.name));
+		const QAction *picked = menu.exec(QCursor::pos());
+		if (!picked)
+			return;
+		name = picked->text().toStdString();
+	}
+	if (obs_source_t *src = obs_get_source_by_name(name.c_str())) {
+		obs_frontend_open_source_interaction(src);
+		obs_source_release(src);
+	}
 }
 
 void MultiSceneRecordDock::on_configure(const std::string &id)

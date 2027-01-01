@@ -444,8 +444,9 @@ inline constexpr const char *kCanvasUuid = "@canvas";
 struct SourceItem {
 	std::string uuid;
 	std::string name;
-	std::string type;     // localized, e.g. "Window Capture"
-	bool browser = false; // the only kind OBS can resize for us
+	std::string type;         // localized, e.g. "Window Capture"
+	bool browser = false;     // the only kind OBS can resize for us
+	bool interactive = false; // OBS can open an "Interact" window for it
 	bool visible = true;
 	uint32_t width = 0; // on-canvas size, already encoder-safe (even, clamped)
 	uint32_t height = 0;

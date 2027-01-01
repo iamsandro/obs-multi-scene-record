@@ -634,6 +634,7 @@ static bool enum_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	const char *type = obs_source_get_display_name(obs_source_get_id(src));
 	b.type = type ? type : "";
 	b.browser = id && strcmp(id, "browser_source") == 0;
+	b.interactive = (obs_source_get_output_flags(src) & OBS_SOURCE_INTERACTION) != 0;
 	b.visible = obs_sceneitem_visible(item);
 	b.width = encoder_safe(fw * ctx->sx, 7680);
 	b.height = encoder_safe(fh * ctx->sy, 4320);

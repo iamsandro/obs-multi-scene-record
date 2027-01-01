@@ -54,6 +54,7 @@ public:
 	QToolButton *horizontal_btn = nullptr;
 	QToolButton *vertical_btn = nullptr;
 	QToolButton *size_btn = nullptr;
+	QToolButton *interact_btn = nullptr; // only with a browser in the scene
 	QToolButton *more_btn = nullptr;
 	QAction *configure_action = nullptr;
 	QAction *replay_action = nullptr;
@@ -93,12 +94,14 @@ public:
 
 signals:
 	void clicked();
+	void double_clicked();
 
 protected:
 	bool event(QEvent *e) override;
 	void paintEvent(QPaintEvent *e) override;
 	void resizeEvent(QResizeEvent *e) override;
 	void mousePressEvent(QMouseEvent *e) override;
+	void mouseDoubleClickEvent(QMouseEvent *e) override;
 
 private:
 	void create_display();
@@ -191,6 +194,7 @@ private:
 	void show_stopping(const std::string &id);
 	void on_record(const std::string &id);
 	void on_pause(const std::string &id);
+	void on_interact(const std::string &id);
 	void on_configure(const std::string &id);
 	void on_toggle_enabled(const std::string &id);
 	void on_remove(const std::string &id);
